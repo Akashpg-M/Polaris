@@ -50,7 +50,10 @@ func main() {
 	// 3. REAL-TIME DASHBOARD BROADCASTER
 	// Subscribes to Redis Pub/Sub topic "spatial:updates" and broadcasts live updates to frontend WebSockets.
 	dashboardRegistry := handler.NewDashboardRegistry()
-	go startDashboardSubscriber(cfg.Redis.URL, dashboardRegistry)
+	subscriberCtx, stopSubscriber := context.WithCancel(context.Background())
+	defer stopSubscriber()
+	dashboardSubscriber := repository.NewResilientRedisSubscriber(healthRedis, "spatial:updates")
+	go startDashboardSubscriber(subscriberCtx, dashboardSubscriber, dashboardRegistry)
 
 	// 4. DEVICE CONNECTION & LEASE MANAGEMENT
 	// Tracks active WebSocket connections per gateway instance using distributed leases in Redis.
@@ -62,8 +65,6 @@ func main() {
 		registryStore,
 		orchestrationMetrics,
 	)
-	subscriberCtx, stopSubscriber := context.WithCancel(context.Background())
-	defer stopSubscriber()
 	// Listens for cross-gateway routing commands targeting devices held by this gateway instance.
 	go connectionManager.StartSubscriber(subscriberCtx)
 
@@ -118,6 +119,14 @@ func main() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "redis", "error": err.Error()})
 			return
 		}
+		if !dashboardSubscriber.Healthy() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "dashboard_subscriber", "subscriber": dashboardSubscriber.State()})
+			return
+		}
+		if !connectionManager.SubscriberHealthy() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "command_subscriber", "subscriber": connectionManager.SubscriberState()})
+			return
+		}
 		if err := registryStore.DB.PingContext(probeCtx); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "registry", "error": err.Error()})
 			return
@@ -163,15 +172,8 @@ func main() {
 }
 
 // Background Redis subscriber forwarding real-time coordinates to connected web dashboards.
-func startDashboardSubscriber(redisURL string, dashboardRegistry *handler.DashboardRegistry) {
-	opts, _ := redis.ParseURL(redisURL)
-	client := redis.NewClient(opts)
-	defer client.Close()
-	pubsub := client.Subscribe(context.Background(), "spatial:updates")
-	defer pubsub.Close()
-	for msg := range pubsub.Channel() {
-		dashboardRegistry.BroadcastToUIs(msg.Payload)
-	}
+func startDashboardSubscriber(ctx context.Context, subscriber *repository.ResilientRedisSubscriber, dashboardRegistry *handler.DashboardRegistry) {
+	subscriber.Run(ctx, func(msg *redis.Message) { dashboardRegistry.BroadcastToUIs(msg.Payload) })
 }
 
 func getEnvFallback(key, fallback string) string {

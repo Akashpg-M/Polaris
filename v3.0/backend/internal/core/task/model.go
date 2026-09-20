@@ -42,26 +42,30 @@ type Target struct {
 }
 
 type Task struct {
-	TaskID           string          `db:"task_id" json:"task_id"`
-	TenantID         string          `db:"tenant_id" json:"tenant_id"`
-	ProjectID        *string         `db:"project_id" json:"project_id,omitempty"`
-	TaskType         string          `db:"task_type" json:"task_type"`
-	Status           string          `db:"status" json:"status"`
-	Priority         string          `db:"priority" json:"priority"`
-	Requirements     json.RawMessage `db:"requirements" json:"requirements"`
-	Target           json.RawMessage `db:"target" json:"target"`
-	AssignedDeviceID *string         `db:"assigned_device_id" json:"assigned_device_id,omitempty"`
-	CorrelationID    string          `db:"correlation_id" json:"correlation_id"`
-	CreatedBy        string          `db:"created_by" json:"created_by"`
-	Version          int64           `db:"version" json:"version"`
-	CreatedAt        time.Time       `db:"created_at" json:"created_at"`
-	UpdatedAt        time.Time       `db:"updated_at" json:"updated_at"`
-	AssignedAt       *time.Time      `db:"assigned_at" json:"assigned_at,omitempty"`
-	StartedAt        *time.Time      `db:"started_at" json:"started_at,omitempty"`
-	CompletedAt      *time.Time      `db:"completed_at" json:"completed_at,omitempty"`
-	FailedAt         *time.Time      `db:"failed_at" json:"failed_at,omitempty"`
-	ExpiresAt        time.Time       `db:"expires_at" json:"expires_at"`
-	FailureReason    *string         `db:"failure_reason" json:"failure_reason,omitempty"`
+	TaskID                  string          `db:"task_id" json:"task_id"`
+	TenantID                string          `db:"tenant_id" json:"tenant_id"`
+	ProjectID               *string         `db:"project_id" json:"project_id,omitempty"`
+	TaskType                string          `db:"task_type" json:"task_type"`
+	Status                  string          `db:"status" json:"status"`
+	Priority                string          `db:"priority" json:"priority"`
+	Requirements            json.RawMessage `db:"requirements" json:"requirements"`
+	Target                  json.RawMessage `db:"target" json:"target"`
+	AssignedDeviceID        *string         `db:"assigned_device_id" json:"assigned_device_id,omitempty"`
+	CorrelationID           string          `db:"correlation_id" json:"correlation_id"`
+	CreatedBy               string          `db:"created_by" json:"created_by"`
+	Version                 int64           `db:"version" json:"version"`
+	CreatedAt               time.Time       `db:"created_at" json:"created_at"`
+	UpdatedAt               time.Time       `db:"updated_at" json:"updated_at"`
+	AssignedAt              *time.Time      `db:"assigned_at" json:"assigned_at,omitempty"`
+	StartedAt               *time.Time      `db:"started_at" json:"started_at,omitempty"`
+	CompletedAt             *time.Time      `db:"completed_at" json:"completed_at,omitempty"`
+	FailedAt                *time.Time      `db:"failed_at" json:"failed_at,omitempty"`
+	ExpiresAt               time.Time       `db:"expires_at" json:"expires_at"`
+	FailureReason           *string         `db:"failure_reason" json:"failure_reason,omitempty"`
+	NextEvaluationAt        time.Time       `db:"next_evaluation_at" json:"next_evaluation_at"`
+	LastSchedulingAttemptAt *time.Time      `db:"last_scheduling_attempt_at" json:"last_scheduling_attempt_at,omitempty"`
+	SchedulingAttempts      int             `db:"scheduling_attempts" json:"scheduling_attempts"`
+	SchedulingReason        *string         `db:"scheduling_reason" json:"scheduling_reason,omitempty"`
 }
 
 func ValidTransition(from, to Status) bool {

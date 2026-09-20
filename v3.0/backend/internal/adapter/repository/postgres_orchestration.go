@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
@@ -27,6 +28,15 @@ func (s *RegistryStore) CreateTask(ctx context.Context, v taskcore.Task, actor, 
 		return err
 	}
 	defer tx.Rollback()
+	if v.ProjectID != nil {
+		var exists bool
+		if err = tx.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM projects WHERE tenant_id=$1 AND project_id=$2)`, v.TenantID, *v.ProjectID); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO tasks(task_id,tenant_id,project_id,task_type,status,priority,requirements,target,correlation_id,created_by,expires_at) VALUES($1,$2,$3,$4,'PENDING',$5,$6,$7,$8,$9,$10)`, v.TaskID, v.TenantID, v.ProjectID, v.TaskType, v.Priority, v.Requirements, v.Target, v.CorrelationID, v.CreatedBy, v.ExpiresAt)
 	if err != nil {
 		return mapPQ(err)
@@ -47,7 +57,7 @@ func (s *RegistryStore) GetTask(ctx context.Context, tenant, id string) (taskcor
 }
 
 func (s *RegistryStore) ListTasks(ctx context.Context, tenant string, limit int, cursor, status, deviceID string) ([]taskcore.Task, error) {
-	if limit < 1 || limit > 100 {
+	if limit < 1 || limit > 101 {
 		limit = 50
 	}
 	args := []interface{}{tenant, limit}
@@ -75,8 +85,16 @@ func (s *RegistryStore) PendingTasks(ctx context.Context, limit int) ([]taskcore
 		limit = 50
 	}
 	result := []taskcore.Task{}
-	err := s.DB.SelectContext(ctx, &result, `SELECT * FROM tasks WHERE status='PENDING' AND expires_at>NOW() ORDER BY CASE priority WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 WHEN 'NORMAL' THEN 3 ELSE 4 END,created_at LIMIT $1`, limit)
+	err := s.DB.SelectContext(ctx, &result, `SELECT * FROM tasks WHERE status='PENDING' AND expires_at>NOW() AND next_evaluation_at<=NOW() ORDER BY CASE priority WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 WHEN 'NORMAL' THEN 3 ELSE 4 END,next_evaluation_at,created_at,task_id LIMIT $1`, limit)
 	return result, err
+}
+
+func (s *RegistryStore) DeferPendingTask(ctx context.Context, tenant, taskID, reason string) error {
+	_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET
+last_scheduling_attempt_at=NOW(), scheduling_attempts=scheduling_attempts+1, scheduling_reason=$3,
+next_evaluation_at=LEAST(expires_at,NOW()+make_interval(secs=>(5*POWER(2,LEAST(scheduling_attempts,6)))::int)), updated_at=NOW()
+WHERE tenant_id=$1 AND task_id=$2 AND status='PENDING'`, tenant, taskID, reason)
+	return err
 }
 
 func (s *RegistryStore) EligibleDevices(ctx context.Context, tenant string, requirements taskcore.Requirements) ([]DeviceCandidate, error) {
@@ -170,7 +188,7 @@ func (s *RegistryStore) GetCommand(ctx context.Context, tenant, id string) (comm
 }
 
 func (s *RegistryStore) ListCommands(ctx context.Context, tenant string, limit int, cursor, status, taskID, deviceID string) ([]command.Record, error) {
-	if limit < 1 || limit > 100 {
+	if limit < 1 || limit > 101 {
 		limit = 50
 	}
 	args := []interface{}{tenant, limit}
@@ -399,7 +417,7 @@ func (s *RegistryStore) RetryTask(ctx context.Context, tenant, taskID, actor, re
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET status='PENDING',assigned_device_id=NULL,assigned_at=NULL,started_at=NULL,completed_at=NULL,failed_at=NULL,failure_reason=NULL,expires_at=$3,updated_at=NOW(),version=version+1 WHERE tenant_id=$1 AND task_id=$2 AND status IN('FAILED','EXPIRED')`, tenant, taskID, expiresAt)
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET status='PENDING',assigned_device_id=NULL,assigned_at=NULL,started_at=NULL,completed_at=NULL,failed_at=NULL,failure_reason=NULL,expires_at=$3,next_evaluation_at=NOW(),last_scheduling_attempt_at=NULL,scheduling_attempts=0,scheduling_reason=NULL,updated_at=NOW(),version=version+1 WHERE tenant_id=$1 AND task_id=$2 AND status IN('FAILED','EXPIRED')`, tenant, taskID, expiresAt)
 	if err != nil {
 		return err
 	}
@@ -466,7 +484,7 @@ func (s *RegistryStore) ReconcileCommands(ctx context.Context, ackTimeout time.D
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryxContext(ctx, `SELECT * FROM commands WHERE status='DELIVERED' AND sent_at < NOW()-$1::interval FOR UPDATE SKIP LOCKED`, ackTimeout.String())
+	rows, err := tx.QueryxContext(ctx, `SELECT * FROM commands WHERE status='DELIVERED' AND sent_at < NOW()-$1::interval ORDER BY sent_at,command_id LIMIT 100 FOR UPDATE SKIP LOCKED`, ackTimeout.String())
 	if err != nil {
 		return err
 	}
@@ -489,14 +507,28 @@ func (s *RegistryStore) ReconcileCommands(ctx context.Context, ackTimeout time.D
 				next, taskNext, reason = string(command.Expired), string(taskcore.Expired), "command expired"
 			}
 			_, err = tx.ExecContext(ctx, `UPDATE commands SET status=$2,completed_at=NOW(),last_error=$3,version=version+1 WHERE command_id=$1 AND status='DELIVERED'`, v.CommandID, next, reason)
+			var taskChanged bool
 			if err == nil {
-				_, err = tx.ExecContext(ctx, `UPDATE tasks SET status=$2,failed_at=NOW(),failure_reason=$3,updated_at=NOW(),version=version+1 WHERE task_id=$1 AND status IN('ASSIGNED','IN_PROGRESS')`, v.TaskID, taskNext, reason)
+				var taskResult sql.Result
+				taskResult, err = tx.ExecContext(ctx, `UPDATE tasks SET status=$2,failed_at=NOW(),failure_reason=$3,updated_at=NOW(),version=version+1 WHERE task_id=$1 AND status IN('ASSIGNED','IN_PROGRESS')`, v.TaskID, taskNext, reason)
+				if taskResult != nil {
+					n, _ := taskResult.RowsAffected()
+					taskChanged = n == 1
+				}
 			}
 			if err == nil {
 				_, err = tx.ExecContext(ctx, `UPDATE device_assignments SET status='RELEASED',updated_at=NOW() WHERE task_id=$1 AND status='ACTIVE'`, v.TaskID)
 			}
 			if err != nil {
 				return err
+			}
+			if err = insertAuditOutbox(ctx, tx, v.TenantID, "reconciler", "COMMAND_"+next, "command", v.CommandID, "", "command."+strings.ToLower(next)+".v1", map[string]string{"command_id": v.CommandID, "reason": reason}); err != nil {
+				return err
+			}
+			if taskChanged {
+				if err = insertAuditOutbox(ctx, tx, v.TenantID, "reconciler", "TASK_"+taskNext, "task", v.TaskID, "", "task."+strings.ToLower(taskNext)+".v1", map[string]string{"task_id": v.TaskID, "reason": reason}); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -510,15 +542,117 @@ func (s *RegistryStore) ReconcileCommands(ctx context.Context, ackTimeout time.D
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `WITH expired AS (UPDATE commands SET status='EXPIRED',completed_at=NOW(),last_error='command expired',version=version+1 WHERE status='PENDING' AND expires_at<=NOW() RETURNING task_id) UPDATE tasks SET status='EXPIRED',failed_at=NOW(),failure_reason='command expired',updated_at=NOW(),version=version+1 WHERE task_id IN(SELECT task_id FROM expired) AND status IN('ASSIGNED','IN_PROGRESS')`)
+	expiredRows, err := tx.QueryxContext(ctx, `SELECT * FROM commands WHERE status='PENDING' AND expires_at<=NOW() ORDER BY expires_at,command_id LIMIT 100 FOR UPDATE SKIP LOCKED`)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE device_assignments a SET status='EXPIRED',updated_at=NOW() FROM tasks t WHERE a.task_id=t.task_id AND a.status='ACTIVE' AND t.status IN('EXPIRED','FAILED','CANCELLED','COMPLETED')`)
+	expired := []command.Record{}
+	for expiredRows.Next() {
+		var v command.Record
+		if err = expiredRows.StructScan(&v); err != nil {
+			expiredRows.Close()
+			return err
+		}
+		expired = append(expired, v)
+	}
+	expiredRows.Close()
+	for _, v := range expired {
+		if _, err = tx.ExecContext(ctx, `UPDATE commands SET status='EXPIRED',completed_at=NOW(),last_error='command expired',version=version+1 WHERE command_id=$1 AND status='PENDING'`, v.CommandID); err != nil {
+			return err
+		}
+		taskResult, taskErr := tx.ExecContext(ctx, `UPDATE tasks SET status='EXPIRED',failed_at=NOW(),failure_reason='command expired',updated_at=NOW(),version=version+1 WHERE task_id=$1 AND status IN('ASSIGNED','IN_PROGRESS')`, v.TaskID)
+		if taskErr != nil {
+			return taskErr
+		}
+		taskRows, _ := taskResult.RowsAffected()
+		if _, err = tx.ExecContext(ctx, `UPDATE device_assignments SET status='EXPIRED',updated_at=NOW() WHERE task_id=$1 AND status='ACTIVE'`, v.TaskID); err != nil {
+			return err
+		}
+		if err = insertAuditOutbox(ctx, tx, v.TenantID, "reconciler", "COMMAND_EXPIRED", "command", v.CommandID, "", "command.expired.v1", map[string]string{"command_id": v.CommandID, "reason": "command expired"}); err != nil {
+			return err
+		}
+		if taskRows == 1 {
+			if err = insertAuditOutbox(ctx, tx, v.TenantID, "reconciler", "TASK_EXPIRED", "task", v.TaskID, "", "task.expired.v1", map[string]string{"task_id": v.TaskID, "reason": "command expired"}); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// RenotifyDueCommands reconstructs transport notification from PostgreSQL.
+// The deterministic event identity makes repeated scans and concurrent workers
+// duplicate-safe while leaving the existing command row authoritative.
+func (s *RegistryStore) RenotifyDueCommands(ctx context.Context, limit int) error {
+	if limit < 1 || limit > 500 {
+		limit = 100
+	}
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryxContext(ctx, `SELECT * FROM commands WHERE status='PENDING' AND available_at<=NOW() AND expires_at>NOW() ORDER BY available_at,command_id LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
+	if err != nil {
+		return err
+	}
+	values := []command.Record{}
+	for rows.Next() {
+		var v command.Record
+		if err = rows.StructScan(&v); err != nil {
+			rows.Close()
+			return err
+		}
+		values = append(values, v)
+	}
+	rows.Close()
+	for _, v := range values {
+		payload, e := json.Marshal(v.Envelope())
+		if e != nil {
+			return e
+		}
+		eventID := fmt.Sprintf("%s:notify:%d", v.CommandID, v.Version)
+		_, e = tx.ExecContext(ctx, `INSERT INTO outbox_events(outbox_id,aggregate_type,aggregate_id,tenant_id,event_id,event_type,schema_version,payload,status) VALUES($1,'command',$2,$3,$4,'command.retry.requested.v1',1,$5,'PENDING') ON CONFLICT(event_id) DO NOTHING`, auth.NewID(), v.CommandID, v.TenantID, eventID, payload)
+		if e != nil {
+			return e
+		}
+	}
 	return tx.Commit()
 }
 
 func (s *RegistryStore) FailExpiredPendingTasks(ctx context.Context) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET status='EXPIRED',failed_at=NOW(),failure_reason='task expired before assignment',updated_at=NOW(),version=version+1 WHERE status IN('PENDING','ASSIGNING') AND expires_at<=NOW()`)
-	return err
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryxContext(ctx, `SELECT tenant_id,task_id FROM tasks WHERE status IN('PENDING','ASSIGNING') AND expires_at<=NOW() ORDER BY expires_at,task_id LIMIT 100 FOR UPDATE SKIP LOCKED`)
+	if err != nil {
+		return err
+	}
+	type dueTask struct{ tenant, id string }
+	due := []dueTask{}
+	for rows.Next() {
+		var v dueTask
+		if err = rows.Scan(&v.tenant, &v.id); err != nil {
+			rows.Close()
+			return err
+		}
+		due = append(due, v)
+	}
+	rows.Close()
+	for _, v := range due {
+		result, e := tx.ExecContext(ctx, `UPDATE tasks SET status='EXPIRED',failed_at=NOW(),failure_reason='task expired before assignment',updated_at=NOW(),version=version+1 WHERE task_id=$1 AND status IN('PENDING','ASSIGNING')`, v.id)
+		if e != nil {
+			return e
+		}
+		n, _ := result.RowsAffected()
+		if n == 0 {
+			continue
+		}
+		if err = insertAuditOutbox(ctx, tx, v.tenant, "reconciler", "TASK_EXPIRED", "task", v.id, "", "task.expired.v1", map[string]string{"task_id": v.id, "reason": "task expired before assignment"}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

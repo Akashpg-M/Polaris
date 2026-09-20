@@ -57,13 +57,22 @@ func (f *fakeWriter) WriteMessages(_ context.Context, m ...kafka.Message) error 
 func (*fakeWriter) Close() error { return nil }
 
 type fakeReader struct {
-	mu        sync.Mutex
-	source    chan kafka.Message
-	commits   []kafka.Message
-	commitErr error
+	mu            sync.Mutex
+	source        chan kafka.Message
+	commits       []kafka.Message
+	commitErr     error
+	fetchFailures int
+	closed        bool
 }
 
 func (f *fakeReader) FetchMessage(ctx context.Context) (kafka.Message, error) {
+	f.mu.Lock()
+	if f.fetchFailures > 0 {
+		f.fetchFailures--
+		f.mu.Unlock()
+		return kafka.Message{}, errors.New("transient broker failure")
+	}
+	f.mu.Unlock()
 	select {
 	case m := <-f.source:
 		return m, nil
@@ -80,7 +89,12 @@ func (f *fakeReader) CommitMessages(_ context.Context, m ...kafka.Message) error
 	f.commits = append(f.commits, m...)
 	return nil
 }
-func (*fakeReader) Close() error { return nil }
+func (f *fakeReader) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
+}
 
 func streamEnvelope(device string, sequence uint64) *events.TelemetryEnvelope {
 	now := time.Now().UTC()
@@ -108,6 +122,73 @@ func TestRedisFailureDoesNotAdvanceSpatialState(t *testing.T) {
 	}
 	if state.calls != 1 {
 		t.Fatalf("spatial applied %d times before/after Redis recovery; want once", state.calls)
+	}
+}
+
+func TestTransientProjectionOutageRecoversAndCommitsOriginalOffset(t *testing.T) {
+	reader := &fakeReader{source: make(chan kafka.Message, 1)}
+	reader.source <- kafkaEnvelope(t, 2, 77, "device-projection-recovery")
+	projection := &fakeProjection{failures: 4, classification: spatial.Accepted}
+	state := &fakeState{}
+	writer := &fakeWriter{}
+	c := &KafkaConsumer{reader: reader, dlq: writer, engine: state, projector: projection, batchSize: 1, flushInterval: time.Hour, maxRetries: 2, done: make(chan struct{})}
+	c.lastProgress.Store(time.Now().UnixMilli())
+	ctx, cancel := context.WithCancel(context.Background())
+	go c.Start(ctx, "projection-recovery")
+	waitForCommits(t, reader, 1)
+	reader.mu.Lock()
+	committed := reader.commits[0]
+	reader.mu.Unlock()
+	if committed.Partition != 2 || committed.Offset != 77 {
+		t.Fatalf("committed partition=%d offset=%d", committed.Partition, committed.Offset)
+	}
+	if state.calls != 1 || len(writer.messages) != 0 {
+		t.Fatalf("state calls=%d DLQ messages=%d", state.calls, len(writer.messages))
+	}
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := c.Wait(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProlongedTransientFailureCancelsWithoutDLQOrCommit(t *testing.T) {
+	reader := &fakeReader{}
+	writer := &fakeWriter{}
+	projection := &fakeProjection{failures: 1_000_000}
+	batch := &partitionBatch{firstQueued: time.Now(), items: []pendingTelemetry{
+		{message: kafkaEnvelope(t, 0, 10, "device-blocked")},
+		{message: kafkaEnvelope(t, 0, 11, "device-behind-blocked")},
+	}}
+	c := &KafkaConsumer{reader: reader, dlq: writer, engine: &fakeState{}, projector: projection, maxRetries: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() { done <- c.flushPartition(ctx, "telemetry.ingress:0", batch) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		projection.mu.Lock()
+		calls := projection.calls
+		projection.mu.Unlock()
+		if calls >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case successful := <-done:
+		if successful {
+			t.Fatal("cancelled transient failure reported successful flush")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("processing retry ignored cancellation")
+	}
+	reader.mu.Lock()
+	commitCount := len(reader.commits)
+	reader.mu.Unlock()
+	if commitCount != 0 || len(writer.messages) != 0 || len(batch.items) != 2 {
+		t.Fatalf("commits=%d DLQ=%d pending=%d", commitCount, len(writer.messages), len(batch.items))
 	}
 }
 
@@ -166,4 +247,84 @@ func TestGracefulShutdownFlushesPartitionsIndependently(t *testing.T) {
 	if !seen[0] || !seen[2] {
 		t.Fatalf("partition commits not independent: %#v", seen)
 	}
+}
+
+func TestTransientFetchFailuresRecoverWithoutSkippingMessage(t *testing.T) {
+	reader := &fakeReader{source: make(chan kafka.Message, 1), fetchFailures: 2}
+	reader.source <- kafkaEnvelope(t, 1, 42, "device-recovered")
+	c := &KafkaConsumer{reader: reader, dlq: &fakeWriter{}, engine: &fakeState{}, projector: &fakeProjection{classification: spatial.Accepted}, batchSize: 1, flushInterval: time.Hour, maxRetries: 1, done: make(chan struct{})}
+	c.lastProgress.Store(time.Now().UnixMilli())
+	ctx, cancel := context.WithCancel(context.Background())
+	go c.Start(ctx, "recovery-test")
+	waitForCommits(t, reader, 1)
+	state := c.FetchState()
+	if !state.Running || !state.Connected || state.ReconnectCount != 2 {
+		t.Fatalf("unexpected fetch recovery state: %+v", state)
+	}
+	reader.mu.Lock()
+	committed := reader.commits[0]
+	reader.mu.Unlock()
+	if committed.Partition != 1 || committed.Offset != 42 {
+		t.Fatalf("wrong committed message: partition=%d offset=%d", committed.Partition, committed.Offset)
+	}
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := c.Wait(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFetchRecoveryRecreatesReaderAndCancellationStopsBackoff(t *testing.T) {
+	failed := &fakeReader{source: make(chan kafka.Message), fetchFailures: 1}
+	recovered := &fakeReader{source: make(chan kafka.Message, 1)}
+	recovered.source <- kafkaEnvelope(t, 2, 9, "device-new-reader")
+	c := &KafkaConsumer{reader: failed, readerFactory: func() telemetryReader { return recovered }, dlq: &fakeWriter{}, engine: &fakeState{}, projector: &fakeProjection{classification: spatial.Accepted}, batchSize: 1, flushInterval: time.Hour, maxRetries: 1, done: make(chan struct{})}
+	c.lastProgress.Store(time.Now().UnixMilli())
+	ctx, cancel := context.WithCancel(context.Background())
+	go c.Start(ctx, "reader-recreation-test")
+	waitForCommits(t, recovered, 1)
+	failed.mu.Lock()
+	oldClosed := failed.closed
+	failed.mu.Unlock()
+	if !oldClosed {
+		t.Fatal("failed reader was not closed during recreation")
+	}
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := c.Wait(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	backoffReader := &fakeReader{source: make(chan kafka.Message), fetchFailures: 100}
+	backoffConsumer := &KafkaConsumer{reader: backoffReader, dlq: &fakeWriter{}, engine: &fakeState{}, projector: &fakeProjection{}, batchSize: 1, flushInterval: time.Hour, maxRetries: 1, done: make(chan struct{})}
+	backoffConsumer.lastProgress.Store(time.Now().UnixMilli())
+	backoffCtx, stopBackoff := context.WithCancel(context.Background())
+	go backoffConsumer.Start(backoffCtx, "backoff-cancel-test")
+	deadline := time.Now().Add(time.Second)
+	for backoffConsumer.FetchState().ReconnectCount == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stopBackoff()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer stopCancel()
+	if err := backoffConsumer.Wait(stopCtx); err != nil {
+		t.Fatalf("cancellation did not interrupt fetch backoff: %v", err)
+	}
+}
+
+func waitForCommits(t *testing.T, reader *fakeReader, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		reader.mu.Lock()
+		got := len(reader.commits)
+		reader.mu.Unlock()
+		if got >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d commits", want)
 }

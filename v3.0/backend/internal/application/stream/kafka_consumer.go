@@ -2,9 +2,13 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,7 +44,9 @@ type latestProjector interface {
 }
 
 type KafkaConsumer struct {
+	readerMu      sync.RWMutex
 	reader        telemetryReader
+	readerFactory func() telemetryReader
 	dlq           telemetryWriter
 	brokerURL     string
 	engine        stateApplier
@@ -50,13 +56,27 @@ type KafkaConsumer struct {
 	maxRetries    int
 	done          chan struct{}
 	lastProgress  atomic.Int64
+	fetchMu       sync.RWMutex
+	fetchState    ConsumerFetchState
+}
+
+type ConsumerFetchState struct {
+	Running        bool      `json:"running"`
+	Connected      bool      `json:"connected"`
+	LastSuccess    time.Time `json:"last_success,omitempty"`
+	LastError      string    `json:"last_error,omitempty"`
+	ReconnectCount uint64    `json:"reconnect_count"`
 }
 
 func NewKafkaConsumer(brokerURL string, engine stateApplier, redisClient *redis.Client) *KafkaConsumer {
+	readerFactory := func() telemetryReader {
+		return kafka.NewReader(kafka.ReaderConfig{Brokers: []string{brokerURL}, Topic: KafkaTelemetryTopic, GroupID: "polaris_engine_group", CommitInterval: 0})
+	}
 	c := &KafkaConsumer{
-		reader:    kafka.NewReader(kafka.ReaderConfig{Brokers: []string{brokerURL}, Topic: KafkaTelemetryTopic, GroupID: "polaris_engine_group", CommitInterval: 0}),
-		dlq:       &kafka.Writer{Addr: kafka.TCP(brokerURL), Topic: DeadLetterTopic, Balancer: &kafka.Hash{}},
-		brokerURL: brokerURL, engine: engine, projector: NewRedisProjector(redisClient),
+		reader:        readerFactory(),
+		readerFactory: readerFactory,
+		dlq:           &kafka.Writer{Addr: kafka.TCP(brokerURL), Topic: DeadLetterTopic, Balancer: &kafka.Hash{}},
+		brokerURL:     brokerURL, engine: engine, projector: NewRedisProjector(redisClient),
 		batchSize: 1000, flushInterval: 150 * time.Millisecond, maxRetries: 5, done: make(chan struct{}),
 	}
 	c.lastProgress.Store(time.Now().UnixMilli())
@@ -67,8 +87,9 @@ func partitionID(message kafka.Message) string {
 	return fmt.Sprintf("%s:%d", message.Topic, message.Partition)
 }
 
-func (c *KafkaConsumer) sendToDLQ(ctx context.Context, msg kafka.Message, reason string) error {
+func (c *KafkaConsumer) sendToDLQ(ctx context.Context, msg kafka.Message, code, reason string) error {
 	return c.dlq.WriteMessages(ctx, kafka.Message{Key: msg.Key, Value: msg.Value, Headers: []kafka.Header{
+		{Key: "failure_category", Value: []byte("PERMANENT_EVENT_FAILURE")}, {Key: "error_code", Value: []byte(code)},
 		{Key: "error_reason", Value: []byte(reason)}, {Key: "source_topic", Value: []byte(msg.Topic)},
 		{Key: "source_partition", Value: []byte(fmt.Sprint(msg.Partition))}, {Key: "source_offset", Value: []byte(fmt.Sprint(msg.Offset))},
 		{Key: "failed_at", Value: []byte(time.Now().UTC().Format(time.RFC3339Nano))},
@@ -78,7 +99,7 @@ func (c *KafkaConsumer) sendToDLQ(ctx context.Context, msg kafka.Message, reason
 func (c *KafkaConsumer) process(ctx context.Context, item pendingTelemetry) bool {
 	envelope, err := events.Unmarshal(item.message.Value)
 	if err != nil {
-		if dlqErr := c.sendToDLQ(ctx, item.message, err.Error()); dlqErr != nil {
+		if dlqErr := c.sendToDLQ(ctx, item.message, telemetryFailureCode(err), err.Error()); dlqErr != nil {
 			slog.Error("permanent telemetry failure could not reach DLQ", "partition", item.message.Partition, "offset", item.message.Offset, "error", dlqErr)
 			return false
 		}
@@ -86,8 +107,7 @@ func (c *KafkaConsumer) process(ctx context.Context, item pendingTelemetry) bool
 		return true
 	}
 
-	var lastErr error
-	for attempt := 1; attempt <= c.maxRetries; attempt++ {
+	for attempt := 1; ; attempt++ {
 		redisClass, projectionErr := c.projector.Apply(ctx, envelope)
 		if projectionErr == nil {
 			memoryClass := spatial.Classification("NOT_APPLIED")
@@ -101,21 +121,39 @@ func (c *KafkaConsumer) process(ctx context.Context, item pendingTelemetry) bool
 			slog.Debug("telemetry state classified", "event_id", envelope.EventID, "spatial", memoryClass, "redis", redisClass)
 			return true
 		}
-		lastErr = projectionErr
 		slog.Warn("transient Redis projection failure", "event_id", envelope.EventID, "attempt", attempt, "error", projectionErr)
-		if attempt < c.maxRetries {
-			select {
-			case <-time.After(time.Duration(attempt*50) * time.Millisecond):
-			case <-ctx.Done():
-				return false
-			}
+		if !waitForProcessingRetry(ctx, attempt, c.maxRetries) {
+			return false
 		}
 	}
-	if err := c.sendToDLQ(ctx, item.message, "retry_exhausted: "+lastErr.Error()); err != nil {
-		slog.Error("retry-exhausted telemetry could not reach DLQ", "offset", item.message.Offset, "error", err)
+}
+
+func telemetryFailureCode(err error) string {
+	if strings.Contains(err.Error(), "unsupported schema_version") {
+		return "UNSUPPORTED_SCHEMA"
+	}
+	if strings.Contains(err.Error(), "malformed envelope") {
+		return "MALFORMED_ENVELOPE"
+	}
+	return "INVALID_TELEMETRY_ENVELOPE"
+}
+
+func waitForProcessingRetry(ctx context.Context, attempt, exponentLimit int) bool {
+	if exponentLimit < 1 {
+		exponentLimit = 5
+	}
+	exponent := min(attempt-1, exponentLimit-1)
+	base := 50 * time.Millisecond * time.Duration(1<<exponent)
+	base = min(base, 5*time.Second)
+	jitter := time.Duration(rand.Int63n(max(int64(base/2), 1)))
+	timer := time.NewTimer(base + jitter)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
 		return false
 	}
-	return true
 }
 
 // flushPartition commits only the highest contiguous successfully processed offset.
@@ -136,7 +174,7 @@ func (c *KafkaConsumer) flushPartition(ctx context.Context, key string, batch *p
 		return false
 	}
 	highest := batch.items[succeeded-1].message
-	if err := c.reader.CommitMessages(ctx, highest); err != nil {
+	if err := c.currentReader().CommitMessages(ctx, highest); err != nil {
 		slog.Error("Kafka commit failed; successful effects will replay", "partition", key, "offset", highest.Offset, "error", err)
 		return false
 	}
@@ -153,7 +191,7 @@ func (c *KafkaConsumer) flushPartition(ctx context.Context, key string, batch *p
 
 func (c *KafkaConsumer) Start(ctx context.Context, workerID string) {
 	defer close(c.done)
-	defer c.reader.Close()
+	defer func() { _ = c.currentReader().Close() }()
 	defer c.dlq.Close()
 	slog.Info("Kafka partition-aware spatial consumer started", "worker_id", workerID, "batch_size", c.batchSize, "flush_interval", c.flushInterval)
 	ticker := time.NewTicker(5 * time.Millisecond)
@@ -163,14 +201,37 @@ func (c *KafkaConsumer) Start(ctx context.Context, workerID string) {
 	fetchErrors := make(chan error, 1)
 	go func() {
 		defer close(fetched)
+		c.setFetchRunning(true)
+		defer c.setFetchRunning(false)
+		// A running FetchMessage call is healthy even when the topic is idle.
+		// Explicit fetch errors set this false for the bounded retry window.
+		c.setFetchSuccess()
+		backoff := 100 * time.Millisecond
 		for {
-			message, err := c.reader.FetchMessage(ctx)
+			message, err := c.currentReader().FetchMessage(ctx)
 			if err != nil {
-				if ctx.Err() == nil {
-					fetchErrors <- err
+				if ctx.Err() != nil {
+					return
 				}
-				return
+				if isPermanentFetchError(err) {
+					c.setFetchFailure(err)
+					fetchErrors <- err
+					return
+				}
+				c.setFetchFailure(err)
+				slog.Warn("transient Kafka fetch failure; retrying", "error", err, "backoff", backoff)
+				if !waitForConsumerRetry(ctx, backoff) {
+					return
+				}
+				if c.readerFactory != nil {
+					c.replaceReader(c.readerFactory())
+				}
+				c.setFetchSuccess()
+				backoff = nextConsumerBackoff(backoff)
+				continue
 			}
+			c.setFetchSuccess()
+			backoff = 100 * time.Millisecond
 			select {
 			case fetched <- message:
 			case <-ctx.Done():
@@ -244,8 +305,82 @@ func (c *KafkaConsumer) Healthy() bool {
 	case <-c.done:
 		return false
 	default:
-		return time.Since(time.UnixMilli(c.lastProgress.Load())) < 2*time.Minute
+		state := c.FetchState()
+		return state.Running && state.Connected && time.Since(time.UnixMilli(c.lastProgress.Load())) < 2*time.Minute
 	}
+}
+
+func (c *KafkaConsumer) FetchState() ConsumerFetchState {
+	c.fetchMu.RLock()
+	defer c.fetchMu.RUnlock()
+	return c.fetchState
+}
+
+func (c *KafkaConsumer) currentReader() telemetryReader {
+	c.readerMu.RLock()
+	defer c.readerMu.RUnlock()
+	return c.reader
+}
+
+func (c *KafkaConsumer) replaceReader(next telemetryReader) {
+	c.readerMu.Lock()
+	previous := c.reader
+	c.reader = next
+	c.readerMu.Unlock()
+	if previous != nil {
+		_ = previous.Close()
+	}
+}
+
+func (c *KafkaConsumer) setFetchRunning(running bool) {
+	c.fetchMu.Lock()
+	c.fetchState.Running = running
+	if !running {
+		c.fetchState.Connected = false
+	}
+	c.fetchMu.Unlock()
+}
+
+func (c *KafkaConsumer) setFetchFailure(err error) {
+	c.fetchMu.Lock()
+	c.fetchState.Connected = false
+	c.fetchState.LastError = err.Error()
+	c.fetchState.ReconnectCount++
+	c.fetchMu.Unlock()
+}
+
+func (c *KafkaConsumer) setFetchSuccess() {
+	c.fetchMu.Lock()
+	c.fetchState.Connected = true
+	c.fetchState.LastError = ""
+	c.fetchState.LastSuccess = time.Now().UTC()
+	c.fetchMu.Unlock()
+}
+
+type permanentFetchError interface{ Permanent() bool }
+
+func isPermanentFetchError(err error) bool {
+	var permanent permanentFetchError
+	return errors.As(err, &permanent) && permanent.Permanent()
+}
+
+func waitForConsumerRetry(ctx context.Context, base time.Duration) bool {
+	jitter := time.Duration(rand.Int63n(max(int64(base/2), 1)))
+	timer := time.NewTimer(base + jitter)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func nextConsumerBackoff(current time.Duration) time.Duration {
+	if current >= 5*time.Second {
+		return 5 * time.Second
+	}
+	return min(current*2, 5*time.Second)
 }
 func (c *KafkaConsumer) Wait(ctx context.Context) error {
 	select {

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
@@ -92,9 +91,26 @@ func (a *OrchestrationAPI) createTask(c *gin.Context) {
 	if in.ExpiresAt != nil {
 		expiresAt = in.ExpiresAt.UTC()
 	}
+	canonicalRequest := struct {
+		ProjectID     *string               `json:"project_id,omitempty"`
+		TaskType      string                `json:"task_type"`
+		Priority      string                `json:"priority"`
+		Requirements  taskcore.Requirements `json:"requirements"`
+		Target        json.RawMessage       `json:"target"`
+		ExpiresAt     *time.Time            `json:"expires_at,omitempty"`
+		CorrelationID string                `json:"correlation_id,omitempty"`
+	}{in.ProjectID, in.TaskType, in.Priority, in.Requirements, in.Target, in.ExpiresAt, c.GetHeader("X-Correlation-ID")}
+	guard, proceed := beginIdempotency(c, a.store, tenant, "create_task", canonicalRequest, false)
+	if !proceed {
+		return
+	}
+	defer guard.Abort()
 	result, err := a.service.CreateTask(c, tenant, principal, RequestID(c), orchestration.CreateTaskInput{ProjectID: in.ProjectID, TaskType: in.TaskType, Priority: in.Priority, Requirements: in.Requirements, Target: in.Target, ExpiresAt: expiresAt, CorrelationID: c.GetHeader("X-Correlation-ID")})
 	if err != nil {
 		orchestrationError(c, err)
+		return
+	}
+	if !guard.Complete(c, http.StatusCreated, result) {
 		return
 	}
 	apiData(c, http.StatusCreated, result)
@@ -106,13 +122,28 @@ func (a *OrchestrationAPI) listTasks(c *gin.Context) {
 		apiError(c, 400, "TENANT_REQUIRED", "Tenant scope is required")
 		return
 	}
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
-	result, err := a.store.ListTasks(c, tenant, limit, c.Query("cursor"), c.Query("status"), c.Query("device_id"))
+	limit, err := strictLimit(c, 50, 100)
+	if err != nil {
+		return
+	}
+	cursor, err := requestedCursor(c, "tasks", tenant)
+	if err != nil {
+		return
+	}
+	result, err := a.store.ListTasks(c, tenant, limit+1, cursor, c.Query("status"), c.Query("device_id"))
 	if err != nil {
 		orchestrationError(c, err)
 		return
 	}
-	apiData(c, 200, result)
+	hasMore := len(result) > limit
+	if hasMore {
+		result = result[:limit]
+	}
+	last := ""
+	if len(result) > 0 {
+		last = result[len(result)-1].TaskID
+	}
+	apiData(c, 200, collection(result, "tasks", tenant, last, hasMore))
 }
 
 func (a *OrchestrationAPI) getTask(c *gin.Context) {
@@ -165,13 +196,28 @@ func (a *OrchestrationAPI) listCommands(c *gin.Context) {
 		apiError(c, 400, "TENANT_REQUIRED", "Tenant scope is required")
 		return
 	}
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
-	result, err := a.store.ListCommands(c, tenant, limit, c.Query("cursor"), c.Query("status"), c.Query("task_id"), c.Query("device_id"))
+	limit, err := strictLimit(c, 50, 100)
+	if err != nil {
+		return
+	}
+	cursor, err := requestedCursor(c, "commands", tenant)
+	if err != nil {
+		return
+	}
+	result, err := a.store.ListCommands(c, tenant, limit+1, cursor, c.Query("status"), c.Query("task_id"), c.Query("device_id"))
 	if err != nil {
 		orchestrationError(c, err)
 		return
 	}
-	apiData(c, 200, result)
+	hasMore := len(result) > limit
+	if hasMore {
+		result = result[:limit]
+	}
+	last := ""
+	if len(result) > 0 {
+		last = result[len(result)-1].CommandID
+	}
+	apiData(c, 200, collection(result, "commands", tenant, last, hasMore))
 }
 
 func (a *OrchestrationAPI) getCommand(c *gin.Context) {

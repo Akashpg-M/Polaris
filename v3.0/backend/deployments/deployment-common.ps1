@@ -17,10 +17,16 @@ function Initialize-DeploymentEnvironment {
     $content = $content.Replace('replace_with_a_url_safe_random_secret', (New-DeploymentHex 32))
     $operator = "pol_op_$(New-DeploymentHex 8).$(New-DeploymentHex 32)"
     $content = $content.Replace('pol_op_replace_with_a_secure_random_secret', $operator)
+    $content = $content.Replace('replace_with_a_cursor_signing_secret', (New-DeploymentHex 32))
     Set-Content -LiteralPath $script:EnvironmentFile -Value $content -Encoding utf8
     Write-Host "Created $script:EnvironmentFile with secure random local credentials."
   }
   $raw = Get-Content -Raw -LiteralPath $script:EnvironmentFile
+  if ($raw -notmatch '(?m)^PAGINATION_CURSOR_SECRET=\S+') {
+    Add-Content -LiteralPath $script:EnvironmentFile -Value "`nPAGINATION_CURSOR_SECRET=$(New-DeploymentHex 32)" -Encoding utf8
+    $raw = Get-Content -Raw -LiteralPath $script:EnvironmentFile
+    Write-Host 'Added a secure pagination cursor signing secret to the existing deployment environment.'
+  }
   if ($raw -match 'replace_with_' -or $raw -notmatch '(?m)^POSTGRES_PASSWORD=\S+' -or $raw -notmatch '(?m)^DEV_PLATFORM_ADMIN_TOKEN=pol_op_[^.]+\.[^\s]+') {
     throw "Deployment .env is incomplete. Copy .env.example to .env and set POSTGRES_PASSWORD and DEV_PLATFORM_ADMIN_TOKEN."
   }

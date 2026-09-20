@@ -10,7 +10,7 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
-// PredictiveZoneStrategy uses historical spatial clustering to predict demand
+// PredictiveZoneStrategy uses a bounded historical density heuristic to suggest demand zones.
 type PredictiveZoneStrategy struct {
 	db *sqlx.DB
 }
@@ -29,7 +29,7 @@ func NewPredictiveZoneStrategy(postgresURL string) (*PredictiveZoneStrategy, err
 
 func (s *PredictiveZoneStrategy) Close() error { return s.db.Close() }
 
-func (s *PredictiveZoneStrategy) GetTargetZones(ctx context.Context) []Zone {
+func (s *PredictiveZoneStrategy) GetTargetZones(ctx context.Context, tenantID string) ([]Zone, error) {
 	// ML Clustering via SQL:
 	// We divide the map into a grid by rounding Lat/Lon to 2 decimal places (~1.1km accuracy).
 	// We count how many pings happened in each grid over the last hour.
@@ -41,16 +41,17 @@ func (s *PredictiveZoneStrategy) GetTargetZones(ctx context.Context) []Zone {
 			ROUND(lon::numeric, 2) AS cluster_lon,
 			COUNT(*) as ping_count
 		FROM telemetry_history
-		WHERE recorded_at >= NOW() - INTERVAL '1 hour'
+		WHERE tenant_id = $1
+		  AND recorded_at >= NOW() - INTERVAL '1 hour'
 		GROUP BY cluster_lat, cluster_lon
 		ORDER BY ping_count DESC
 		LIMIT 3; -- Pick the top 3 highest-density hotspots
 	`
 
-	rows, err := s.db.QueryxContext(ctx, query)
+	rows, err := s.db.QueryxContext(ctx, query, tenantID)
 	if err != nil {
-		slog.Error("Failed to run predictive clustering", "error", err)
-		return []Zone{} // Fallback to empty if DB is busy
+		slog.Error("predictive density query failed", "tenant_id", tenantID, "error", err)
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -68,14 +69,17 @@ func (s *PredictiveZoneStrategy) GetTargetZones(ctx context.Context) []Zone {
 				RadiusKm:       2.0, // Create a 2km radius catch-zone
 				RequiredAssets: 5,   // Require 5 drones to pre-position here
 				TargetClass:    pb.NodeType_NODE_TYPE_DRONE,
-				TenantID:       "alpha_logistics",
+				TenantID:       tenantID,
 			})
 			hubIndex++
 		}
 	}
 
 	if len(zones) > 0 {
-		slog.Info("Predictive ML Engine updated hotspots", "clusters_found", len(zones))
+		slog.Info("predictive density zones updated", "tenant_id", tenantID, "clusters_found", len(zones))
 	}
-	return zones
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return zones, nil
 }

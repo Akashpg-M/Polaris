@@ -89,3 +89,25 @@ func Can(role Role, permission string) bool {
 		return false
 	}
 }
+
+// PermissionNames exposes stable product capabilities without leaking the
+// middleware's compact internal permission vocabulary.
+func PermissionNames(role Role) []string {
+	permissions := []string{}
+	if Can(role, "read") {
+		permissions = append(permissions, "registry:read", "twin:read", "mobility:read", "task:read", "command:read")
+	}
+	if Can(role, "mutate") {
+		permissions = append(permissions, "registry:write")
+	}
+	if Can(role, "orchestrate") {
+		permissions = append(permissions, "task:create", "task:cancel", "command:cancel")
+	}
+	if Can(role, "admin_retry") {
+		permissions = append(permissions, "task:retry", "command:retry")
+	}
+	if Can(role, "audit") {
+		permissions = append(permissions, "audit:read")
+	}
+	return permissions
+}

@@ -41,7 +41,7 @@ export function serializeProtobufTelemetry(data: {
 	const bootBytes = encoder.encode(data.deviceBootId);
 
   // Allocate a safe upper-bound workspace buffer
-  const buffer = new ArrayBuffer(256);
+  const buffer = new ArrayBuffer(160 + idBytes.length + tenantBytes.length + bootBytes.length);
   const view = new DataView(buffer);
   let offset = 0;
 

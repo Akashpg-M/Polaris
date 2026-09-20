@@ -6,6 +6,8 @@ import { TwinComponentCard } from '../components/twin/TwinComponentCard';
 import { EmptyState, ErrorState, PageLoader } from '../components/ui/States';
 import { deviceTypeLabel, exactTime, formatCoordinates, formatSpeed, relativeTime } from '../lib/format';
 import { useProjects, useTwin } from '../features/fleet/queries';
+import { useAuth } from '../features/auth/AuthContext';
+import { can } from '../lib/permissions';
 
 const tabs = ['overview', 'twin', 'telemetry', 'capabilities'] as const;
 type Tab = typeof tabs[number];
@@ -15,6 +17,7 @@ function Metadata({ label, value, mono = false }: { label: string; value?: strin
 }
 
 export default function DeviceDetail() {
+  const { session } = useAuth();
   const { deviceId = '' } = useParams();
   const [params, setParams] = useSearchParams();
   const requested = params.get('tab') as Tab;
@@ -31,9 +34,9 @@ export default function DeviceDetail() {
   const selectTab = (next: Tab) => setParams(next === 'overview' ? {} : { tab: next });
 
   return <div className="page-stack device-detail">
-    <Link to="/devices" className="back-link"><ArrowLeft /> Back to devices</Link>
+    <div className="page-actions"><Link to="/devices" className="back-link"><ArrowLeft /> Back to devices</Link>{session&&can(session.role,'manageRegistry')&&<Link className="button secondary" to={`/registry/devices/${encodeURIComponent(deviceId)}`}>Manage registry</Link>}</div>
     <header className="device-hero"><div className="device-identity"><span className="hero-device-icon"><DeviceTypeIcon type={device.device_type_id} size={30} /></span><div><p>{deviceTypeLabel(device.device_type_id)}</p><h1>{device.display_name}</h1><code>{device.device_id}</code></div></div><div className="device-hero-status"><div className="badge-row"><LifecycleBadge status={device.lifecycle_status} /><ConnectivityBadge status={value.connectivity.status} /></div><span title={exactTime(value.connectivity.last_seen_at)}>{value.connectivity.last_seen_at ? `Last seen ${relativeTime(value.connectivity.last_seen_at)}` : 'No accepted telemetry yet'}</span></div></header>
-    <nav className="detail-tabs" aria-label="Device detail sections">{tabs.map(item => <button key={item} className={tab === item ? 'active' : ''} onClick={() => selectTab(item)}>{item.charAt(0).toUpperCase() + item.slice(1)}</button>)}<span className="disabled-tab" title="Available in a later frontend phase">Tasks · Later</span></nav>
+    <nav className="detail-tabs" aria-label="Device detail sections">{tabs.map(item => <button key={item} className={tab === item ? 'active' : ''} onClick={() => selectTab(item)}>{item.charAt(0).toUpperCase() + item.slice(1)}</button>)}<Link className="disabled-tab" to={`/tasks?device=${encodeURIComponent(deviceId)}`}>Tasks</Link></nav>
 
     {tab === 'overview' && <div className="detail-layout">
       <section className="detail-main page-stack">
@@ -52,4 +55,3 @@ export default function DeviceDetail() {
     {tab === 'capabilities' && <section className="panel"><div className="panel-title"><div><p className="eyebrow">Read-only in Phase 1</p><h2>Assigned capabilities</h2></div><span>{value.capabilities.length} assigned</span></div>{value.capabilities.length ? <div className="capability-grid">{value.capabilities.map(capability => <article key={capability.capability_id}><span className="capability-icon"><Cpu /></span><div><h3>{capability.display_name}</h3><code>{capability.capability_id}</code><p>{capability.description || 'No catalog description.'}</p></div><LifecycleBadge status={capability.enabled ? 'ACTIVE' : 'SUSPENDED'} /><details className="technical-details"><summary><Tag /> Device configuration</summary><pre className="structured-data">{JSON.stringify(capability.configuration || {}, null, 2)}</pre></details></article>)}</div> : <EmptyState title="No capabilities assigned" message="A tenant administrator can assign capabilities through the registry API in a later frontend phase." />}</section>}
   </div>;
 }
-

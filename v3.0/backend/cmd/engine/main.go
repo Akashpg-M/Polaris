@@ -183,6 +183,8 @@ func main() {
 	{
 		// Registry API manages tenants, devices, credentials, and connection tickets
 		registryAPI := handler.NewRegistryAPI(registryStore, redisClient, envDuration("DEVICE_STALE_AFTER", 30*time.Second), envDuration("DEVICE_OFFLINE_AFTER", 90*time.Second), envDuration("CONNECTION_TICKET_TTL", 30*time.Second))
+		registryAPI.SetProjectionRebuilder(stream.NewProjectionRebuilder(registryStore, stream.NewRedisProjector(redisClient)))
+		registryAPI.SetOutboxRelay(outboxRelay)
 		if mobilityModule != nil && mobilityCfg.SpatialEnabled {
 			registryAPI.SetLifecycleHook(func(tenant, device, status string) {
 				if device == "" {
@@ -208,13 +210,7 @@ func main() {
 			handler.NewMobilityAPI(mobilityModule.Spatial, mobilityModule, mobilityCfg.MaxRawCandidates).Register(protected)
 		}
 
-		protected.GET("/zones/predicted", func(c *gin.Context) {
-			if predictiveStrategy != nil {
-				c.JSON(200, gin.H{"status": "success", "data": predictiveStrategy.GetTargetZones(context.Background())})
-			} else {
-				c.JSON(200, gin.H{"status": "success", "data": []interface{}{}})
-			}
-		})
+		protected.GET("/zones/predicted", handler.PredictedZonesHandler(predictiveStrategy))
 	}
 
 	// Health and readiness probes inspecting all sub-components
@@ -240,6 +236,11 @@ func main() {
 		}
 		if err := registryStore.DB.PingContext(probeCtx); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "registry", "error": err.Error()})
+			return
+		}
+		outboxState, err := registryStore.OutboxStatus(probeCtx, "")
+		if err != nil || !outboxRelay.Status().Running || outboxState.FailedCount > 0 {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "outbox", "failed_count": outboxState.FailedCount})
 			return
 		}
 		if err := archiver.Ready(probeCtx); err != nil {

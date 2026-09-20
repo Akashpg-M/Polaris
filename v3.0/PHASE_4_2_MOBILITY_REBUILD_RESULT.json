@@ -1,0 +1,19 @@
+﻿{
+    "excluded":  [
+                     "REBUILD-INACTIVE-1789274580497",
+                     "REBUILD-COMPUTE-1789274580497",
+                     "REBUILD-FOREIGN-1789274580497"
+                 ],
+    "mobility_state":  "READY",
+    "measured_at":  "2026-09-13T04:43:29.1068641Z",
+    "road_sequence_before":  2,
+    "cross_tenant":  0,
+    "duplicates":  0,
+    "road_sequence_after":  2,
+    "recovered":  [
+                      "REBUILD-ROAD-1789274580497",
+                      "REBUILD-ROBOT-1789274580497",
+                      "REBUILD-STATIC-1789274580497"
+                  ],
+    "readiness_transition_observed":  true
+}

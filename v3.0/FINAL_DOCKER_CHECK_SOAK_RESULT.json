@@ -1,0 +1,196 @@
+﻿{
+    "connection_setup_us":  41531473,
+    "counters":  {
+                     "commands_delivered":  120,
+                     "connected_at_end":  0,
+                     "connection_errors":  0,
+                     "connections_established":  1000,
+                     "duplicate_deliveries":  0,
+                     "duplicate_physical_executions":  0,
+                     "identity_mutations":  0,
+                     "physical_executions":  120,
+                     "task_requests_attempted":  120,
+                     "tasks_assigned_immediately":  109,
+                     "tasks_created":  120,
+                     "telemetry_sent":  8500
+                 },
+    "devices":  1000,
+    "distribution":  {
+                         "ground_robot":  200,
+                         "non_spatial":  150,
+                         "road_vehicle":  400,
+                         "static":  250
+                     },
+    "duration":  "45s",
+    "error_totals":  {
+                         "expected":  58,
+                         "server_error":  0,
+                         "transport_error":  0,
+                         "unexpected":  0
+                     },
+    "errors":  {
+                   "command.cancelled":  0,
+                   "command.client_error":  0,
+                   "command.conflict":  0,
+                   "command.no_route":  0,
+                   "command.routing_busy":  0,
+                   "command.server_error":  0,
+                   "command.timeout":  0,
+                   "command.transport_error":  0,
+                   "command.unexpected":  0,
+                   "nearby.cancelled":  0,
+                   "nearby.client_error":  0,
+                   "nearby.conflict":  0,
+                   "nearby.no_route":  0,
+                   "nearby.routing_busy":  0,
+                   "nearby.server_error":  0,
+                   "nearby.timeout":  2,
+                   "nearby.transport_error":  0,
+                   "nearby.unexpected":  0,
+                   "route.cancelled":  0,
+                   "route.client_error":  0,
+                   "route.conflict":  0,
+                   "route.no_route":  0,
+                   "route.routing_busy":  54,
+                   "route.server_error":  0,
+                   "route.timeout":  2,
+                   "route.transport_error":  0,
+                   "route.unexpected":  0,
+                   "task.cancelled":  0,
+                   "task.client_error":  0,
+                   "task.conflict":  0,
+                   "task.no_route":  0,
+                   "task.routing_busy":  0,
+                   "task.server_error":  0,
+                   "task.timeout":  0,
+                   "task.transport_error":  0,
+                   "task.unexpected":  0
+               },
+    "latency":  {
+                    "command_delivery":  {
+                                             "count":  120,
+                                             "max_us":  5887363,
+                                             "p50_us":  2032880,
+                                             "p95_us":  4776659,
+                                             "p99_us":  5229703
+                                         },
+                    "command_gateway_to_ack":  {
+                                                   "count":  120,
+                                                   "max_us":  2069453,
+                                                   "p50_us":  61231,
+                                                   "p95_us":  1163275,
+                                                   "p99_us":  1832850
+                                               },
+                    "command_kafka_to_gateway":  {
+                                                     "count":  120,
+                                                     "max_us":  3573071,
+                                                     "p50_us":  1158857,
+                                                     "p95_us":  1828580,
+                                                     "p99_us":  3395555
+                                                 },
+                    "command_persist_to_kafka":  {
+                                                     "count":  120,
+                                                     "max_us":  3265115,
+                                                     "p50_us":  768809,
+                                                     "p95_us":  1418394,
+                                                     "p99_us":  2863640
+                                                 },
+                    "nearby_query":  {
+                                         "count":  312,
+                                         "max_us":  1463929,
+                                         "p50_us":  36193,
+                                         "p95_us":  577935,
+                                         "p99_us":  1060469
+                                     },
+                    "route":  {
+                                  "count":  258,
+                                  "max_us":  1444591,
+                                  "p50_us":  37639,
+                                  "p95_us":  432386,
+                                  "p99_us":  957696
+                              },
+                    "task_candidate_selection":  {
+                                                     "count":  120,
+                                                     "max_us":  1247729,
+                                                     "p50_us":  39051,
+                                                     "p95_us":  365169,
+                                                     "p99_us":  732321
+                                                 },
+                    "task_creation_assignment":  {
+                                                     "count":  120,
+                                                     "max_us":  7543062,
+                                                     "p50_us":  221586,
+                                                     "p95_us":  2063802,
+                                                     "p99_us":  3899194
+                                                 },
+                    "task_persistence":  {
+                                             "count":  120,
+                                             "max_us":  2491697,
+                                             "p50_us":  76240,
+                                             "p95_us":  592212,
+                                             "p99_us":  949864
+                                         },
+                    "task_routing_planning":  {
+                                                  "count":  120,
+                                                  "max_us":  6825458,
+                                                  "p50_us":  11,
+                                                  "p95_us":  379421,
+                                                  "p99_us":  1333369
+                                              }
+                },
+    "measured_at":  "2026-09-13T04:48:18.1014976Z",
+    "final_runtime":  {
+                          "engine":  {
+                                         "core":  "READY",
+                                         "modules":  {
+                                                         "mobility":  {
+                                                                          "state":  "READY",
+                                                                          "message":  "spatial and configured routing components started",
+                                                                          "components":  {
+                                                                                             "routing":  {
+                                                                                                             "state":  "READY"
+                                                                                                         },
+                                                                                             "spatial":  {
+                                                                                                             "state":  "READY"
+                                                                                                         }
+                                                                                         },
+                                                                          "details":  {
+                                                                                          "road_edges":  1442876,
+                                                                                          "road_graph_version":  "chennai-v1",
+                                                                                          "road_nodes":  690268,
+                                                                                          "routing_runtime":  {
+                                                                                                                  "requests":  436,
+                                                                                                                  "routing_busy":  78,
+                                                                                                                  "queue_depth":  0,
+                                                                                                                  "queue_capacity":  64,
+                                                                                                                  "active_tenants":  0
+                                                                                                              },
+                                                                                          "routing_snapshot_version":  9,
+                                                                                          "traffic_edge_states":  6,
+                                                                                          "traffic_overlay_bytes":  11543008,
+                                                                                          "traffic_refresh_interval":  "15s",
+                                                                                          "traffic_scope":  "SHARED_TRUSTED"
+                                                                                      }
+                                                                      }
+                                                     },
+                                         "runtime":  {
+                                                         "db_idle":  9,
+                                                         "db_in_use":  0,
+                                                         "db_open_connections":  9,
+                                                         "db_wait_count":  0,
+                                                         "goroutines":  75
+                                                     },
+                                         "status":  "ready"
+                                     },
+                          "gateway":  {
+                                          "runtime":  {
+                                                          "db_idle":  10,
+                                                          "db_in_use":  0,
+                                                          "db_open_connections":  10,
+                                                          "db_wait_count":  9916,
+                                                          "goroutines":  32
+                                                      },
+                                          "status":  "ready"
+                                      }
+                      }
+}

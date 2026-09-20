@@ -55,6 +55,19 @@ type CredentialMetadata struct {
 	RevokedAt    *time.Time `db:"revoked_at" json:"revoked_at,omitempty"`
 }
 
+type OperatorKeyMetadata struct {
+	APIKeyID    string     `db:"api_key_id" json:"api_key_id"`
+	TenantID    *string    `db:"tenant_id" json:"tenant_id,omitempty"`
+	Name        string     `db:"name" json:"name"`
+	TokenPrefix string     `db:"token_prefix" json:"token_prefix"`
+	Role        string     `db:"role" json:"role"`
+	Status      string     `db:"status" json:"status"`
+	IssuedAt    time.Time  `db:"issued_at" json:"issued_at"`
+	ExpiresAt   *time.Time `db:"expires_at" json:"expires_at,omitempty"`
+	LastUsedAt  *time.Time `db:"last_used_at" json:"last_used_at,omitempty"`
+	RevokedAt   *time.Time `db:"revoked_at" json:"revoked_at,omitempty"`
+}
+
 func ValidTransition(from, to string) bool {
 	switch from + ">" + to {
 	case "REGISTERED>ACTIVE", "REGISTERED>DECOMMISSIONED", "ACTIVE>SUSPENDED", "ACTIVE>DECOMMISSIONED", "SUSPENDED>ACTIVE", "SUSPENDED>DECOMMISSIONED":

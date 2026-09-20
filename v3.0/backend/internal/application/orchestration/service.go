@@ -38,9 +38,15 @@ type CreateTaskInput struct {
 }
 
 type CreateResult struct {
-	Task    taskcore.Task   `json:"task"`
-	Command *command.Record `json:"command,omitempty"`
-	Timing  *TaskPathTiming `json:"timing,omitempty"`
+	Task       taskcore.Task      `json:"task"`
+	Command    *command.Record    `json:"command,omitempty"`
+	Scheduling *SchedulingOutcome `json:"scheduling,omitempty"`
+	Timing     *TaskPathTiming    `json:"timing,omitempty"`
+}
+
+type SchedulingOutcome struct {
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type TaskPathTiming struct {
@@ -104,11 +110,22 @@ func (s *Service) CreateTask(ctx context.Context, tenant string, principal auth.
 		if in.Requirements.PlanningMode != taskcore.PlanningDeviceLocal && in.Requirements.PlanningMode != taskcore.PlanningPolarisRequired {
 			return CreateResult{}, ErrInvalidTask
 		}
+		if in.Requirements.PlanningMode == taskcore.PlanningPolarisRequired {
+			if _, _, ok := targetCoordinates(in.Target); !ok {
+				return CreateResult{}, ErrInvalidTask
+			}
+		}
 	} else if in.Requirements.PlanningMode != "" {
 		return CreateResult{}, ErrInvalidTask
 	}
-	if in.ProjectID != nil && in.Requirements.ProjectID == "" {
+	if in.ProjectID != nil && in.Requirements.ProjectID != "" && *in.ProjectID != in.Requirements.ProjectID {
+		return CreateResult{}, ErrInvalidTask
+	}
+	if in.ProjectID != nil {
 		in.Requirements.ProjectID = *in.ProjectID
+	} else if in.Requirements.ProjectID != "" {
+		projectID := in.Requirements.ProjectID
+		in.ProjectID = &projectID
 	}
 	requirements, _ := json.Marshal(in.Requirements)
 	correlation := in.CorrelationID
@@ -129,15 +146,28 @@ func (s *Service) CreateTask(ctx context.Context, tenant string, principal auth.
 	}
 	cmd, assignTiming, assignErr := s.assignTimed(ctx, created, principal.APIKeyID, requestID)
 	timing.add(assignTiming)
-	if assignErr != nil && !errors.Is(assignErr, ErrNoEligibleDevice) && !errors.Is(assignErr, repository.ErrConflict) {
-		return CreateResult{Task: created}, assignErr
-	}
 	created, _ = s.store.GetTask(ctx, tenant, v.TaskID)
 	if assignErr == nil {
 		s.metrics.CommandsCreated.Add(1)
-		return CreateResult{Task: created, Command: &cmd}, nil
+		return CreateResult{Task: created, Command: &cmd, Scheduling: &SchedulingOutcome{Status: "ASSIGNED"}}, nil
 	}
-	return CreateResult{Task: created}, nil
+	reason := SchedulingReason(assignErr)
+	_ = s.store.DeferPendingTask(ctx, tenant, v.TaskID, reason)
+	created, _ = s.store.GetTask(ctx, tenant, v.TaskID)
+	return CreateResult{Task: created, Scheduling: &SchedulingOutcome{Status: "DEFERRED", Reason: reason}}, nil
+}
+
+func SchedulingReason(err error) string {
+	switch {
+	case errors.Is(err, ErrNoEligibleDevice):
+		return "NO_ELIGIBLE_DEVICE"
+	case errors.Is(err, repository.ErrConflict), errors.Is(err, repository.ErrInvalidTransition):
+		return "ASSIGNMENT_CONFLICT"
+	case errors.Is(err, extension.ErrPlanningRequired), errors.Is(err, extension.ErrNoTaskPlanner):
+		return "PLANNER_UNAVAILABLE"
+	default:
+		return "DEPENDENCY_UNAVAILABLE"
+	}
 }
 
 func (s *Service) Assign(ctx context.Context, v taskcore.Task, actor, requestID string) (command.Record, error) {
@@ -187,64 +217,73 @@ func (s *Service) assignTimed(ctx context.Context, v taskcore.Task, actor, reque
 			proposals = append(proposals, extension.Candidate{DeviceID: candidate.DeviceID})
 		}
 	}
-	// Candidate evaluation is deliberately bounded. Providers may rank a
-	// domain-specific subset and Core appends deterministic eligible fallbacks,
-	// but a single task must not fan out Redis reads across an entire tenant.
-	if request.Limit > 0 && len(proposals) > request.Limit {
-		proposals = proposals[:request.Limit]
-	}
 	type candidateState struct {
 		twin, connection *redis.MapStringStringCmd
 	}
-	states := make(map[string]candidateState, len(eligible))
-	pipe := s.redis.Pipeline()
-	for _, proposal := range proposals {
-		if _, allowed := eligible[proposal.DeviceID]; !allowed {
-			continue
-		}
-		if _, exists := states[proposal.DeviceID]; exists {
-			continue
-		}
-		states[proposal.DeviceID] = candidateState{
-			twin:       pipe.HGetAll(ctx, "polaris:twin:"+v.TenantID+":"+proposal.DeviceID),
-			connection: pipe.HGetAll(ctx, "polaris:connection:"+v.TenantID+":"+proposal.DeviceID),
-		}
+	// Redis-dependent eligibility is evaluated in bounded pages. A page with no
+	// usable device is not mistaken for exhaustion of the authoritative set.
+	const candidateSearchBudget = 500
+	pageSize := request.Limit
+	if pageSize < 1 {
+		pageSize = 50
 	}
-	if _, pipeErr := pipe.Exec(ctx); pipeErr != nil && !errors.Is(pipeErr, redis.Nil) {
-		timing.RoutingDurationUS += candidateTiming.RoutingDuration.Microseconds()
-		timing.CandidateSelectionDurationUS += (time.Since(selectionStarted) - candidateTiming.RoutingDuration).Microseconds()
-		return command.Record{}, timing, pipeErr
-	}
-	ranked := make([]rankedCandidate, 0, len(proposals))
-	for order, proposal := range proposals {
-		candidate, allowed := eligible[proposal.DeviceID]
-		if !allowed {
-			continue
-		}
-		loaded := states[candidate.DeviceID]
-		state, stateErr := loaded.twin.Result()
-		connection, connectionErr := loaded.connection.Result()
-		if stateErr != nil || connectionErr != nil || (state["connectivity_status"] != "ONLINE" && !activeConnectionState(connection)) {
-			continue
-		}
-		var reported struct {
-			Lat           float64 `json:"lat"`
-			Lon           float64 `json:"lon"`
-			EnergyPercent int32   `json:"energy_percent"`
-		}
-		hasReported := json.Unmarshal([]byte(state["reported_state"]), &reported) == nil
-		_, _, hasSpatialTarget := targetCoordinates(v.Target)
-		if (!hasReported && (requirements.MinimumBattery > 0 || hasSpatialTarget)) || (hasReported && reported.EnergyPercent < requirements.MinimumBattery) {
-			continue
-		}
-		distance := 0.0
-		if targetLat, targetLon, ok := targetCoordinates(v.Target); ok {
-			distance = haversineMeters(reported.Lat, reported.Lon, targetLat, targetLon)
-			if requirements.MaximumDistanceM > 0 && distance > requirements.MaximumDistanceM {
+	searchLimit := min(len(proposals), candidateSearchBudget)
+	ranked := make([]rankedCandidate, 0, min(pageSize, searchLimit))
+	for pageStart := 0; pageStart < searchLimit; pageStart += pageSize {
+		pageEnd := min(pageStart+pageSize, searchLimit)
+		page := proposals[pageStart:pageEnd]
+		states := make(map[string]candidateState, len(page))
+		pipe := s.redis.Pipeline()
+		for _, proposal := range page {
+			if _, allowed := eligible[proposal.DeviceID]; !allowed {
 				continue
 			}
+			if _, exists := states[proposal.DeviceID]; exists {
+				continue
+			}
+			states[proposal.DeviceID] = candidateState{
+				twin:       pipe.HGetAll(ctx, "polaris:twin:"+v.TenantID+":"+proposal.DeviceID),
+				connection: pipe.HGetAll(ctx, "polaris:connection:"+v.TenantID+":"+proposal.DeviceID),
+			}
 		}
-		ranked = append(ranked, rankedCandidate{id: candidate.DeviceID, distance: distance, battery: reported.EnergyPercent, domainScore: proposal.DomainScore, proposalOrder: order, twin: twinFromState(v.TenantID, candidate.DeviceID, state, connection)})
+		if _, pipeErr := pipe.Exec(ctx); pipeErr != nil && !errors.Is(pipeErr, redis.Nil) {
+			timing.RoutingDurationUS += candidateTiming.RoutingDuration.Microseconds()
+			timing.CandidateSelectionDurationUS += (time.Since(selectionStarted) - candidateTiming.RoutingDuration).Microseconds()
+			return command.Record{}, timing, pipeErr
+		}
+		for pageOffset, proposal := range page {
+			candidate, allowed := eligible[proposal.DeviceID]
+			if !allowed {
+				continue
+			}
+			loaded := states[candidate.DeviceID]
+			state, stateErr := loaded.twin.Result()
+			connection, connectionErr := loaded.connection.Result()
+			if stateErr != nil || connectionErr != nil || (state["connectivity_status"] != "ONLINE" && !activeConnectionState(connection)) {
+				continue
+			}
+			var reported struct {
+				Lat           float64 `json:"lat"`
+				Lon           float64 `json:"lon"`
+				EnergyPercent int32   `json:"energy_percent"`
+			}
+			hasReported := json.Unmarshal([]byte(state["reported_state"]), &reported) == nil
+			_, _, hasSpatialTarget := targetCoordinates(v.Target)
+			if (!hasReported && (requirements.MinimumBattery > 0 || hasSpatialTarget)) || (hasReported && reported.EnergyPercent < requirements.MinimumBattery) {
+				continue
+			}
+			distance := 0.0
+			if targetLat, targetLon, ok := targetCoordinates(v.Target); ok {
+				distance = haversineMeters(reported.Lat, reported.Lon, targetLat, targetLon)
+				if requirements.MaximumDistanceM > 0 && distance > requirements.MaximumDistanceM {
+					continue
+				}
+			}
+			ranked = append(ranked, rankedCandidate{id: candidate.DeviceID, distance: distance, battery: reported.EnergyPercent, domainScore: proposal.DomainScore, proposalOrder: pageStart + pageOffset, twin: twinFromState(v.TenantID, candidate.DeviceID, state, connection)})
+		}
+		if len(ranked) >= 8 {
+			break
+		}
 	}
 	sort.Slice(ranked, func(i, j int) bool {
 		if domainRanked {

@@ -56,7 +56,7 @@ redis.call('HSET', KEYS[1],
   'component:spatial/v1', ARGV[9],
   'component:battery/v1', ARGV[10])
 redis.call('ZADD', KEYS[3], ARGV[6], ARGV[8])
-redis.call('PUBLISH', ARGV[7], ARGV[5])
+if ARGV[7] ~= '' then redis.call('PUBLISH', ARGV[7], ARGV[5]) end
 return classification
 `)
 
@@ -79,6 +79,14 @@ func dashboardEnvelopeJSON(e *events.TelemetryEnvelope) ([]byte, error) {
 }
 
 func (p *RedisProjector) Apply(ctx context.Context, e *events.TelemetryEnvelope) (spatial.Classification, error) {
+	return p.apply(ctx, e, time.Now().UTC().UnixMilli(), DashboardUpdatesChannel)
+}
+
+func (p *RedisProjector) ApplyRebuild(ctx context.Context, e *events.TelemetryEnvelope) (spatial.Classification, error) {
+	return p.apply(ctx, e, e.IngestedAt, "")
+}
+
+func (p *RedisProjector) apply(ctx context.Context, e *events.TelemetryEnvelope, lastSeen int64, publishChannel string) (spatial.Classification, error) {
 	data, err := dashboardEnvelopeJSON(e)
 	if err != nil {
 		return "", err
@@ -98,7 +106,7 @@ func (p *RedisProjector) Apply(ctx context.Context, e *events.TelemetryEnvelope)
 	spatialComponent, _ := json.Marshal(twincore.ComponentEnvelope{Type: "spatial/v1", SchemaVersion: 1, ObservedAt: observedAt, BootID: e.DeviceBootID, SequenceNumber: e.SequenceNumber, Payload: spatialPayload})
 	batteryComponent, _ := json.Marshal(twincore.ComponentEnvelope{Type: "battery/v1", SchemaVersion: 1, ObservedAt: observedAt, BootID: e.DeviceBootID, SequenceNumber: e.SequenceNumber, Payload: batteryPayload})
 	result, err := latestStateScript.Run(ctx, p.client, []string{key, key + ":retired_boots", "polaris:devices:last-seen"},
-		e.DeviceBootID, e.BootStartedAt, e.SequenceNumber, e.EventID, string(data), time.Now().UTC().UnixMilli(), DashboardUpdatesChannel, e.TenantID+":"+e.DeviceID, string(spatialComponent), string(batteryComponent)).Text()
+		e.DeviceBootID, e.BootStartedAt, e.SequenceNumber, e.EventID, string(data), lastSeen, publishChannel, e.TenantID+":"+e.DeviceID, string(spatialComponent), string(batteryComponent)).Text()
 	return spatial.Classification(result), err
 }
 

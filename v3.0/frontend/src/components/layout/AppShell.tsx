@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Activity, Boxes, ChevronLeft, ChevronRight, Command, FolderKanban, History, LayoutDashboard, ListTodo, Map, MapPinned, Menu, Moon, Plus, Route, Search, ServerCog, Settings2, Sun, TrafficCone, Waypoints, X } from 'lucide-react';
+import { Activity, Boxes, ChevronLeft, ChevronRight, Command, Eye, FileClock, FolderKanban, HeartPulse, History, KeyRound, LayoutDashboard, ListTodo, Map, MapPinned, Menu, Moon, Plus, Radio, Route, Search, ServerCog, Settings2, Sun, TrafficCone, Waypoints, Workflow, X } from 'lucide-react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { can, roleLabel } from '../../lib/permissions';
 import { useAuth } from '../../features/auth/AuthContext';
@@ -15,11 +15,6 @@ const primary = [
   { to: '/twins', label: 'Digital twins', icon: Waypoints },
   { to: '/projects', label: 'Projects', icon: FolderKanban },
 ];
-const future = [
-  { label: 'Registry', icon: Settings2 },
-  { label: 'Observability', icon: ServerCog },
-];
-
 export function AppShell({ children }: { children: ReactNode }) {
   const { session, signOut, changeTenant } = useAuth();
   const { status } = useDashboard();
@@ -55,8 +50,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         <NavLink to="/mobility/nearby" title={collapsed?'Nearby search':undefined} onClick={()=>setMobileOpen(false)} className={({isActive})=>`nav-item ${isActive?'active':''}`}><MapPinned/><span>Nearby search</span></NavLink>
         <NavLink to="/mobility/routes" title={collapsed?'Routing':undefined} onClick={()=>setMobileOpen(false)} className={({isActive})=>`nav-item ${isActive?'active':''}`}><Route/><span>Routing</span></NavLink>
         <NavLink to="/mobility/traffic" title={collapsed?'Traffic':undefined} onClick={()=>setMobileOpen(false)} className={({isActive})=>`nav-item ${isActive?'active':''}`}><TrafficCone/><span>Traffic</span></NavLink>
-        <p className="nav-group-label future-label">Later phases</p>
-        {future.map(item => <span key={item.label} className="nav-item disabled" title={`${item.label} · Later phase`}><item.icon /><span>{item.label}</span><small>Later</small></span>)}
+        {session && can(session.role, 'manageRegistry') && <><p className="nav-group-label future-label">Registry</p><NavLink to="/registry/tenants" className={({isActive})=>`nav-item ${isActive?'active':''}`}><Settings2/><span>Tenants</span></NavLink><NavLink to="/registry/projects" className={({isActive})=>`nav-item ${isActive?'active':''}`}><FolderKanban/><span>Projects</span></NavLink><NavLink to="/registry/devices/new" className={({isActive})=>`nav-item ${isActive?'active':''}`}><Plus/><span>Register device</span></NavLink><NavLink to="/registry/capabilities" className={({isActive})=>`nav-item ${isActive?'active':''}`}><Workflow/><span>Capabilities</span></NavLink><NavLink to="/registry/credentials" className={({isActive})=>`nav-item ${isActive?'active':''}`}><KeyRound/><span>Credentials</span></NavLink></>}
+        <p className="nav-group-label future-label">Observability</p><NavLink to="/observability/health" className={({isActive})=>`nav-item ${isActive?'active':''}`}><HeartPulse/><span>Health</span></NavLink><NavLink to="/observability/metrics" className={({isActive})=>`nav-item ${isActive?'active':''}`}><ServerCog/><span>Metrics</span></NavLink><NavLink to="/observability/failures" className={({isActive})=>`nav-item ${isActive?'active':''}`}><Activity/><span>Failures</span></NavLink>{session && can(session.role,'viewAudit')&&<NavLink to="/observability/audit" className={({isActive})=>`nav-item ${isActive?'active':''}`}><FileClock/><span>Audit</span></NavLink>}<NavLink to="/observability/events" className={({isActive})=>`nav-item ${isActive?'active':''}`}><Eye/><span>Live events</span></NavLink>
+        <p className="nav-group-label future-label">Developer</p><NavLink to="/developer/architecture" className={({isActive})=>`nav-item ${isActive?'active':''}`}><Workflow/><span>Architecture</span></NavLink><NavLink to="/developer/trace" className={({isActive})=>`nav-item ${isActive?'active':''}`}><Search/><span>Entity trace</span></NavLink>{session && can(session.role,'manageRegistry')&&<NavLink to="/developer/simulator" className={({isActive})=>`nav-item ${isActive?'active':''}`}><Radio/><span>Simulator</span></NavLink>}
       </nav>
       <div className="sidebar-bottom">
         <div className="control-health"><span className="control-icon"><Activity /></span><span><strong>Core services</strong><small>Deployment connected</small></span></div>

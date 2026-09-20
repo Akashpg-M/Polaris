@@ -39,6 +39,9 @@ func (w *Worker) Start(ctx context.Context) {
 }
 
 func (w *Worker) run(ctx context.Context) {
+	if err := w.store.RenotifyDueCommands(ctx, 100); err != nil {
+		slog.Error("due command notification recovery failed", "error", err)
+	}
 	if err := w.store.ReconcileCommands(ctx, w.ackTimeout); err != nil {
 		slog.Error("command reconciliation failed", "error", err)
 	}
@@ -55,6 +58,11 @@ func (w *Worker) run(ctx context.Context) {
 	}
 	for _, v := range pending {
 		_, err = w.service.Assign(ctx, v, "reconciler", "")
+		if err != nil {
+			if deferErr := w.store.DeferPendingTask(ctx, v.TenantID, v.TaskID, orchestration.SchedulingReason(err)); deferErr != nil {
+				slog.Error("pending task deferral failed", "task_id", v.TaskID, "error", deferErr)
+			}
+		}
 		if err != nil && !errors.Is(err, orchestration.ErrNoEligibleDevice) && !errors.Is(err, repository.ErrConflict) && !errors.Is(err, repository.ErrInvalidTransition) {
 			slog.Error("pending task assignment failed", "task_id", v.TaskID, "error", err)
 		}

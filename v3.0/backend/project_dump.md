@@ -46,8 +46,13 @@ backend
 ├── data
 │   └── chennai-metro.osm.pbf
 ├── deployments
+│   ├── .env
+│   ├── .env.example
+│   ├── .gitignore
+│   ├── deployment-common.ps1
 │   ├── docker-compose.yml
 │   ├── init.sql
+│   ├── logs.ps1
 │   ├── phase2-identity-test.ps1
 │   ├── phase3-command-test.ps1
 │   ├── phase4-closure-soak.ps1
@@ -56,7 +61,11 @@ backend
 │   ├── phase4-module-isolation-test.ps1
 │   ├── phase4-routing-overload-test.ps1
 │   ├── reliability-test.ps1
-│   └── smoke-test.ps1
+│   ├── smoke-test.ps1
+│   ├── start.ps1
+│   ├── status.ps1
+│   ├── stop.ps1
+│   └── verify-deployment.ps1
 ├── Dockerfile
 ├── gateway.exe
 ├── go.mod
@@ -66,29 +75,53 @@ backend
 │   │   ├── handler
 │   │   │   ├── dashboard.go
 │   │   │   ├── device_connections.go
+│   │   │   ├── idempotency.go
+│   │   │   ├── idempotency_integration_test.go
 │   │   │   ├── ingestion.go
 │   │   │   ├── ingestion_test.go
 │   │   │   ├── match.go
+│   │   │   ├── me_test.go
 │   │   │   ├── mobility_api.go
+│   │   │   ├── operator_key_policy_test.go
 │   │   │   ├── orchestration_api.go
+│   │   │   ├── pagination.go
+│   │   │   ├── pagination_test.go
+│   │   │   ├── predicted_zones_test.go
+│   │   │   ├── project_tenant_integration_test.go
 │   │   │   ├── registry_api.go
 │   │   │   └── registry_api_test.go
-│   │   ├── osrm
 │   │   └── repository
+│   │       ├── capability_contract_integration_test.go
+│   │       ├── idempotency_integration_test.go
 │   │       ├── kafka_event_publisher.go
 │   │       ├── kafka_stream.go
+│   │       ├── operator_authority_test.go
+│   │       ├── operator_keys_integration_test.go
+│   │       ├── outbox_recovery_integration_test.go
+│   │       ├── pending_task_fairness_integration_test.go
+│   │       ├── postgres_idempotency.go
+│   │       ├── postgres_operator_keys.go
 │   │       ├── postgres_orchestration.go
 │   │       ├── postgres_registry.go
-│   │       └── redis_connection.go
+│   │       ├── reconciliation_lifecycle_integration_test.go
+│   │       ├── redis_connection.go
+│   │       ├── redis_subscriber.go
+│   │       ├── redis_subscriber_test.go
+│   │       └── ticket_authority_integration_test.go
 │   ├── application
 │   │   ├── dispatch
-│   │   │   └── dispatcher.go
+│   │   │   ├── dispatcher.go
+│   │   │   └── dispatcher_test.go
 │   │   ├── orchestration
+│   │   │   ├── candidate_pagination_integration_test.go
 │   │   │   ├── metrics.go
+│   │   │   ├── project_scope_test.go
 │   │   │   ├── service.go
-│   │   │   └── service_test.go
+│   │   │   ├── service_test.go
+│   │   │   └── task_create_outcome_integration_test.go
 │   │   ├── orchestrator
 │   │   │   ├── predictive_strategy.go
+│   │   │   ├── predictive_strategy_integration_test.go
 │   │   │   ├── strategies.go
 │   │   │   └── zone.go
 │   │   ├── outbox
@@ -103,20 +136,23 @@ backend
 │   │   │   ├── archiver_integration_test.go
 │   │   │   ├── kafka_consumer.go
 │   │   │   ├── kafka_consumer_reliability_test.go
+│   │   │   ├── projection_rebuild.go
+│   │   │   ├── projection_rebuild_integration_test.go
 │   │   │   ├── redis_projection.go
 │   │   │   ├── redis_projection_integration_test.go
 │   │   │   └── state_fanout.go
 │   │   └── twin
-│   │       └── connectivity.go
+│   │       ├── connectivity.go
+│   │       └── connectivity_integration_test.go
 │   ├── architecture
 │   │   └── consistency_test.go
 │   ├── config
 │   │   └── config.go
 │   ├── core
-│   │   ├── actor
 │   │   ├── auth
 │   │   │   ├── auth.go
-│   │   │   └── auth_test.go
+│   │   │   ├── auth_test.go
+│   │   │   └── permissions_test.go
 │   │   ├── command
 │   │   │   ├── model.go
 │   │   │   └── model_test.go
@@ -135,7 +171,6 @@ backend
 │   │   ├── registry
 │   │   │   ├── model.go
 │   │   │   └── model_test.go
-│   │   ├── routing
 │   │   ├── simulation
 │   │   │   ├── ca_runline.go
 │   │   │   └── protocols.go
@@ -157,6 +192,7 @@ backend
 │           ├── matching
 │           │   └── candidate_provider.go
 │           ├── model
+│           │   ├── h3_cell_test.go
 │           │   └── model.go
 │           ├── module.go
 │           ├── module_test.go
@@ -182,7 +218,8 @@ backend
 │           │   ├── rtree_contention_test.go
 │           │   └── spatial_test.go
 │           └── traffic_consumer.go
-└── project_dump.md
+├── project_dump.md
+└── SysArch_Dataflow.txt
 ```
 
 # File Contents
@@ -218,9 +255,13 @@ RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=1 GOOS=linux go 
 
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates wget
+RUN addgroup -S polaris && adduser -S -G polaris -h /app polaris
 WORKDIR /app
-COPY --from=build /out/service /app/service
-COPY data /app/data
+COPY --from=build --chown=polaris:polaris /out/service /app/service
+COPY --chown=polaris:polaris data /app/data
+USER polaris
+EXPOSE 6080 6081
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["/app/service"]
 ```
 
@@ -440,20 +481,212 @@ gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 
 ---
 
+## SysArch_Dataflow.txt
+
+**[Empty File]**
+
+---
+
 ## data\chennai-metro.osm.pbf
 
 **[Skipped - File Too Large (21996.9 KB)]**
 
 ---
 
+## deployments\.env
+
+```
+﻿# Copy to .env or run start.ps1, which creates a local file with secure random
+# values. Do not commit the generated .env file.
+APP_ENV=production
+LOG_LEVEL=info
+
+POSTGRES_USER=polaris_user
+POSTGRES_DB=polaris_core
+POSTGRES_PASSWORD=46cd6d14eb8a6f095a5bd7fa13ba38d0d9aeac9fafd47de2bc87dc54522fec83
+DEV_PLATFORM_ADMIN_TOKEN=pol_op_5ef11025cd7ee49a.145620e22ac425cdb30facd9cde0465cd4b609347acb6c932b37c0a08b840c06
+
+# The browser-facing frontend is public. Direct service and infrastructure
+# ports default to loopback and are intended for diagnostics only.
+PUBLIC_BIND_ADDRESS=0.0.0.0
+FRONTEND_PORT=5173
+SERVICE_BIND_ADDRESS=127.0.0.1
+GATEWAY_PORT=6080
+ENGINE_PORT=6081
+INFRA_BIND_ADDRESS=127.0.0.1
+POSTGRES_PORT=5432
+REDIS_PORT=6379
+REDPANDA_KAFKA_PORT=9092
+REDPANDA_ADMIN_PORT=9644
+
+GATEWAY_ID=gateway-1
+CONNECTION_LEASE_TTL=30s
+COMMAND_RECONCILE_INTERVAL=1s
+COMMAND_ACK_TIMEOUT=5s
+COMMAND_MAX_ATTEMPTS=5
+DEVICE_STALE_AFTER=30s
+DEVICE_OFFLINE_AFTER=90s
+OFFLINE_SCAN_INTERVAL=10s
+CONNECTION_TICKET_TTL=30s
+OUTBOX_BATCH_SIZE=100
+OUTBOX_POLL_INTERVAL=500ms
+
+POLARIS_MODULE_MOBILITY_ENABLED=true
+POLARIS_MODULE_MOBILITY_REQUIRED=false
+MOBILITY_SPATIAL_ENABLED=true
+MOBILITY_ROUTING_ENABLED=true
+MOBILITY_ROAD_GRAPH_PATH=data/chennai-metro.osm.pbf
+MOBILITY_ROAD_GRAPH_VERSION=chennai-v1
+
+LOG_MAX_SIZE=20m
+LOG_MAX_FILES=5
+
+
+PAGINATION_CURSOR_SECRET=54d1c69b6efb24162572b51f17bfba77d15683b3e63ff6d49157045af1ad009d
+```
+
+---
+
+## deployments\.env.example
+
+```
+# Copy to .env or run start.ps1, which creates a local file with secure random
+# values. Do not commit the generated .env file.
+APP_ENV=production
+LOG_LEVEL=info
+
+POSTGRES_USER=polaris_user
+POSTGRES_DB=polaris_core
+POSTGRES_PASSWORD=replace_with_a_url_safe_random_secret
+DEV_PLATFORM_ADMIN_TOKEN=pol_op_replace_with_a_secure_random_secret
+PAGINATION_CURSOR_SECRET=replace_with_a_cursor_signing_secret
+
+# The browser-facing frontend is public. Direct service and infrastructure
+# ports default to loopback and are intended for diagnostics only.
+PUBLIC_BIND_ADDRESS=0.0.0.0
+FRONTEND_PORT=5173
+SERVICE_BIND_ADDRESS=127.0.0.1
+GATEWAY_PORT=6080
+ENGINE_PORT=6081
+INFRA_BIND_ADDRESS=127.0.0.1
+POSTGRES_PORT=5432
+REDIS_PORT=6379
+REDPANDA_KAFKA_PORT=9092
+REDPANDA_ADMIN_PORT=9644
+
+GATEWAY_ID=gateway-1
+CONNECTION_LEASE_TTL=30s
+COMMAND_RECONCILE_INTERVAL=1s
+COMMAND_ACK_TIMEOUT=5s
+COMMAND_MAX_ATTEMPTS=5
+DEVICE_STALE_AFTER=30s
+DEVICE_OFFLINE_AFTER=90s
+OFFLINE_SCAN_INTERVAL=10s
+CONNECTION_TICKET_TTL=30s
+OUTBOX_BATCH_SIZE=100
+OUTBOX_POLL_INTERVAL=500ms
+
+POLARIS_MODULE_MOBILITY_ENABLED=true
+POLARIS_MODULE_MOBILITY_REQUIRED=false
+MOBILITY_SPATIAL_ENABLED=true
+MOBILITY_ROUTING_ENABLED=true
+MOBILITY_ROAD_GRAPH_PATH=data/chennai-metro.osm.pbf
+MOBILITY_ROAD_GRAPH_VERSION=chennai-v1
+
+LOG_MAX_SIZE=20m
+LOG_MAX_FILES=5
+```
+
+---
+
+## deployments\.gitignore
+
+```
+.env
+```
+
+---
+
+## deployments\deployment-common.ps1
+
+```
+$ErrorActionPreference = 'Stop'
+$script:DeploymentDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:ComposeFile = Join-Path $script:DeploymentDir 'docker-compose.yml'
+$script:EnvironmentFile = Join-Path $script:DeploymentDir '.env'
+$script:EnvironmentExample = Join-Path $script:DeploymentDir '.env.example'
+
+function New-DeploymentHex([int]$bytes) {
+  $buffer = New-Object byte[] $bytes
+  $generator = [Security.Cryptography.RandomNumberGenerator]::Create()
+  try { $generator.GetBytes($buffer) } finally { $generator.Dispose() }
+  return ([BitConverter]::ToString($buffer) -replace '-', '').ToLowerInvariant()
+}
+
+function Initialize-DeploymentEnvironment {
+  if (-not (Test-Path -LiteralPath $script:EnvironmentFile)) {
+    $content = Get-Content -Raw -LiteralPath $script:EnvironmentExample
+    $content = $content.Replace('replace_with_a_url_safe_random_secret', (New-DeploymentHex 32))
+    $operator = "pol_op_$(New-DeploymentHex 8).$(New-DeploymentHex 32)"
+    $content = $content.Replace('pol_op_replace_with_a_secure_random_secret', $operator)
+    $content = $content.Replace('replace_with_a_cursor_signing_secret', (New-DeploymentHex 32))
+    Set-Content -LiteralPath $script:EnvironmentFile -Value $content -Encoding utf8
+    Write-Host "Created $script:EnvironmentFile with secure random local credentials."
+  }
+  $raw = Get-Content -Raw -LiteralPath $script:EnvironmentFile
+  if ($raw -notmatch '(?m)^PAGINATION_CURSOR_SECRET=\S+') {
+    Add-Content -LiteralPath $script:EnvironmentFile -Value "`nPAGINATION_CURSOR_SECRET=$(New-DeploymentHex 32)" -Encoding utf8
+    $raw = Get-Content -Raw -LiteralPath $script:EnvironmentFile
+    Write-Host 'Added a secure pagination cursor signing secret to the existing deployment environment.'
+  }
+  if ($raw -match 'replace_with_' -or $raw -notmatch '(?m)^POSTGRES_PASSWORD=\S+' -or $raw -notmatch '(?m)^DEV_PLATFORM_ADMIN_TOKEN=pol_op_[^.]+\.[^\s]+') {
+    throw "Deployment .env is incomplete. Copy .env.example to .env and set POSTGRES_PASSWORD and DEV_PLATFORM_ADMIN_TOKEN."
+  }
+}
+
+function Get-DeploymentValue([string]$name, [string]$fallback) {
+  if (-not (Test-Path -LiteralPath $script:EnvironmentFile)) { return $fallback }
+  $line = Get-Content -LiteralPath $script:EnvironmentFile | Where-Object { $_ -match "^$([regex]::Escape($name))=" } | Select-Object -Last 1
+  if (-not $line) { return $fallback }
+  $value = ($line -split '=', 2)[1].Trim()
+  if ($value) { return $value }
+  return $fallback
+}
+
+function Assert-DockerAvailable {
+  docker version | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Docker Desktop/Engine is not available.' }
+  docker compose version | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Docker Compose v2 is not available.' }
+}
+
+function Get-ComposeArguments {
+  return @('compose', '--env-file', $script:EnvironmentFile, '-f', $script:ComposeFile)
+}
+```
+
+---
+
 ## deployments\docker-compose.yml
 
 ```yaml
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  networks: [polaris]
+  logging:
+    driver: json-file
+    options:
+      max-size: ${LOG_MAX_SIZE:-20m}
+      max-file: ${LOG_MAX_FILES:-5}
+
 services:
   redpanda:
+    <<: *service-defaults
     image: docker.redpanda.com/redpandadata/redpanda:v24.3.18
     command: ["redpanda", "start", "--smp=1", "--memory=1G", "--reserve-memory=0M", "--overprovisioned", "--node-id=0", "--kafka-addr=PLAINTEXT://0.0.0.0:29092,OUTSIDE://0.0.0.0:9092", "--advertise-kafka-addr=PLAINTEXT://redpanda:29092,OUTSIDE://localhost:9092"]
-    ports: ["9092:9092", "9644:9644"]
+    ports:
+      - "${INFRA_BIND_ADDRESS:-127.0.0.1}:${REDPANDA_KAFKA_PORT:-9092}:9092"
+      - "${INFRA_BIND_ADDRESS:-127.0.0.1}:${REDPANDA_ADMIN_PORT:-9644}:9644"
     volumes:
       - polaris_redpanda_data:/var/lib/redpanda/data
     healthcheck:
@@ -463,9 +696,12 @@ services:
       retries: 20
       start_period: 10s
   redis:
+    <<: *service-defaults
     image: redis:7.4-alpine
-    command: ["redis-server", "--save", ""]
-    ports: ["6379:6379"]
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    ports: ["${INFRA_BIND_ADDRESS:-127.0.0.1}:${REDIS_PORT:-6379}:6379"]
+    volumes:
+      - polaris_redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -473,6 +709,8 @@ services:
       retries: 20
   kafka-init:
     image: docker.redpanda.com/redpandadata/redpanda:v24.3.18
+    restart: "no"
+    networks: [polaris]
     depends_on:
       redpanda: { condition: service_healthy }
     entrypoint: ["/bin/sh", "-ec"]
@@ -489,44 +727,51 @@ services:
         rpk topic create device.command.v1 --partitions 3 --replicas 1 -X brokers=redpanda:29092 || true
         rpk topic create device.command.ack.v1 --partitions 3 --replicas 1 -X brokers=redpanda:29092 || true
         rpk topic create device.command.result.v1 --partitions 3 --replicas 1 -X brokers=redpanda:29092 || true
+        rpk topic create device.command.dead-letter.v1 --partitions 3 --replicas 1 -X brokers=redpanda:29092 || true
   postgres:
+    <<: *service-defaults
     image: postgis/postgis:16-3.4
     environment:
-      POSTGRES_USER: polaris_user
-      POSTGRES_PASSWORD: polaris_password
-      POSTGRES_DB: polaris_core
-    ports: ["5432:5432"]
+      POSTGRES_USER: ${POSTGRES_USER:-polaris_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend/deployments/.env}
+      POSTGRES_DB: ${POSTGRES_DB:-polaris_core}
+    ports: ["${INFRA_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"]
     volumes:
       - polaris_pg_data:/var/lib/postgresql/data
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U polaris_user -d polaris_core"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 3s
       timeout: 3s
       retries: 20
   postgres-migrate:
     image: postgis/postgis:16-3.4
+    restart: "no"
+    networks: [polaris]
     environment:
-      PGPASSWORD: polaris_password
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend/deployments/.env}
     volumes:
       - ./init.sql:/migrations/init.sql:ro
     depends_on:
       postgres: { condition: service_healthy }
-    command: ["psql", "-h", "postgres", "-U", "polaris_user", "-d", "polaris_core", "-v", "ON_ERROR_STOP=1", "-f", "/migrations/init.sql"]
+    command: ["psql", "-h", "postgres", "-U", "${POSTGRES_USER:-polaris_user}", "-d", "${POSTGRES_DB:-polaris_core}", "-v", "ON_ERROR_STOP=1", "-f", "/migrations/init.sql"]
   gateway:
+    <<: *service-defaults
     build:
       context: ..
       dockerfile: Dockerfile
       args: { SERVICE: gateway }
     environment:
+      APP_ENV: ${APP_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       GATEWAY_PORT: "6080"
       KAFKA_BROKER_URL: redpanda:29092
       REDIS_URL: redis://redis:6379/0
-      POSTGRES_URL: postgres://polaris_user:polaris_password@postgres:5432/polaris_core?sslmode=disable
+      POSTGRES_URL: postgres://${POSTGRES_USER:-polaris_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend/deployments/.env}@postgres:5432/${POSTGRES_DB:-polaris_core}?sslmode=disable
       GATEWAY_ID: ${GATEWAY_ID:-gateway-1}
       CONNECTION_LEASE_TTL: ${CONNECTION_LEASE_TTL:-30s}
       COMMAND_RECONCILE_INTERVAL: ${COMMAND_RECONCILE_INTERVAL:-1s}
-    ports: ["6080:6080"]
+    ports: ["${SERVICE_BIND_ADDRESS:-127.0.0.1}:${GATEWAY_PORT:-6080}:6080"]
     depends_on:
       kafka-init: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
@@ -537,16 +782,20 @@ services:
       timeout: 3s
       retries: 20
   engine:
+    <<: *service-defaults
     build:
       context: ..
       dockerfile: Dockerfile
       args: { SERVICE: engine }
     environment:
+      APP_ENV: ${APP_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       ENGINE_PORT: "6081"
       KAFKA_BROKER_URL: redpanda:29092
       REDIS_URL: redis://redis:6379/0
-      POSTGRES_URL: postgres://polaris_user:polaris_password@postgres:5432/polaris_core?sslmode=disable
-      DEV_PLATFORM_ADMIN_TOKEN: ${DEV_PLATFORM_ADMIN_TOKEN:-}
+      POSTGRES_URL: postgres://${POSTGRES_USER:-polaris_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend/deployments/.env}@postgres:5432/${POSTGRES_DB:-polaris_core}?sslmode=disable
+      DEV_PLATFORM_ADMIN_TOKEN: ${DEV_PLATFORM_ADMIN_TOKEN:?Set DEV_PLATFORM_ADMIN_TOKEN in backend/deployments/.env}
+      PAGINATION_CURSOR_SECRET: ${PAGINATION_CURSOR_SECRET:?Set PAGINATION_CURSOR_SECRET in backend/deployments/.env}
       DEVICE_STALE_AFTER: ${DEVICE_STALE_AFTER:-30s}
       DEVICE_OFFLINE_AFTER: ${DEVICE_OFFLINE_AFTER:-90s}
       OFFLINE_SCAN_INTERVAL: ${OFFLINE_SCAN_INTERVAL:-10s}
@@ -580,7 +829,7 @@ services:
       MOBILITY_TRAFFIC_SCOPE: ${MOBILITY_TRAFFIC_SCOPE:-SHARED_TRUSTED}
       MOBILITY_ROAD_GRAPH_PATH: ${MOBILITY_ROAD_GRAPH_PATH:-data/chennai-metro.osm.pbf}
       MOBILITY_ROAD_GRAPH_VERSION: ${MOBILITY_ROAD_GRAPH_VERSION:-chennai-v1}
-    ports: ["6081:6081"]
+    ports: ["${SERVICE_BIND_ADDRESS:-127.0.0.1}:${ENGINE_PORT:-6081}:6081"]
     depends_on:
       kafka-init: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
@@ -592,10 +841,11 @@ services:
       retries: 30
       start_period: 20s
   frontend:
+    <<: *service-defaults
     build:
       context: ../../frontend
       dockerfile: Dockerfile
-    ports: ["5173:80"]
+    ports: ["${PUBLIC_BIND_ADDRESS:-0.0.0.0}:${FRONTEND_PORT:-5173}:80"]
     depends_on:
       gateway: { condition: service_healthy }
       engine: { condition: service_healthy }
@@ -607,6 +857,11 @@ services:
 volumes:
   polaris_pg_data:
   polaris_redpanda_data:
+  polaris_redis_data:
+
+networks:
+  polaris:
+    driver: bridge
 ```
 
 ---
@@ -642,6 +897,7 @@ CREATE TABLE IF NOT EXISTS telemetry_history (
     
     battery INT,
 	recorded_at TIMESTAMP NOT NULL,
+	boot_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 	observed_at TIMESTAMPTZ NOT NULL,
 	ingested_at TIMESTAMPTZ NOT NULL,
 	schema_version INT NOT NULL,
@@ -663,6 +919,8 @@ ALTER TABLE telemetry_history ADD COLUMN IF NOT EXISTS observed_at TIMESTAMPTZ;
 ALTER TABLE telemetry_history ADD COLUMN IF NOT EXISTS ingested_at TIMESTAMPTZ;
 ALTER TABLE telemetry_history ADD COLUMN IF NOT EXISTS schema_version INT;
 ALTER TABLE telemetry_history ADD COLUMN IF NOT EXISTS correlation_id VARCHAR(128);
+ALTER TABLE telemetry_history ADD COLUMN IF NOT EXISTS boot_started_at TIMESTAMPTZ;
+ALTER TABLE telemetry_history ALTER COLUMN boot_started_at SET DEFAULT NOW();
 UPDATE telemetry_history SET
   event_id=COALESCE(event_id, 'legacy:' || id),
   device_boot_id=COALESCE(device_boot_id, 'legacy'),
@@ -671,6 +929,12 @@ UPDATE telemetry_history SET
   ingested_at=COALESCE(ingested_at, recorded_at AT TIME ZONE 'UTC'),
   schema_version=COALESCE(schema_version, 0),
   correlation_id=COALESCE(correlation_id, 'legacy:' || id);
+UPDATE telemetry_history t SET boot_started_at=b.started_at
+FROM (
+  SELECT tenant_id,device_id,device_boot_id,MIN(observed_at) AS started_at
+  FROM telemetry_history GROUP BY tenant_id,device_id,device_boot_id
+) b
+WHERE t.boot_started_at IS NULL AND t.tenant_id=b.tenant_id AND t.device_id=b.device_id AND t.device_boot_id=b.device_boot_id;
 ALTER TABLE telemetry_history ALTER COLUMN event_id SET NOT NULL;
 ALTER TABLE telemetry_history ALTER COLUMN device_boot_id SET NOT NULL;
 ALTER TABLE telemetry_history ALTER COLUMN sequence_number SET NOT NULL;
@@ -678,11 +942,13 @@ ALTER TABLE telemetry_history ALTER COLUMN observed_at SET NOT NULL;
 ALTER TABLE telemetry_history ALTER COLUMN ingested_at SET NOT NULL;
 ALTER TABLE telemetry_history ALTER COLUMN schema_version SET NOT NULL;
 ALTER TABLE telemetry_history ALTER COLUMN correlation_id SET NOT NULL;
+ALTER TABLE telemetry_history ALTER COLUMN boot_started_at SET NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_telemetry_event_id ON telemetry_history(event_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_telemetry_device_sequence ON telemetry_history(tenant_id, device_id, device_boot_id, sequence_number);
 
 -- Index for fast historical reporting (e.g., "Where was Drone-1001 yesterday?")
 CREATE INDEX IF NOT EXISTS idx_telemetry_node_time ON telemetry_history(device_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_rebuild ON telemetry_history(tenant_id, device_id, boot_started_at, sequence_number);
 
 -- Index for predictive queries using standard floats
 CREATE INDEX IF NOT EXISTS idx_telemetry_predictive ON telemetry_history(recorded_at, lat, lon);
@@ -722,6 +988,11 @@ CREATE TABLE IF NOT EXISTS device_capabilities (
   configuration JSONB NOT NULL DEFAULT '{}', enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY(tenant_id,device_id,capability_id), FOREIGN KEY(tenant_id,device_id) REFERENCES devices(tenant_id,device_id)
 );
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='uq_projects_tenant_project') THEN
+    ALTER TABLE projects ADD CONSTRAINT uq_projects_tenant_project UNIQUE(tenant_id,project_id);
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_device_capabilities_tenant_capability_device ON device_capabilities(tenant_id,capability_id,device_id) WHERE enabled;
 CREATE TABLE IF NOT EXISTS device_credentials (
   credential_id UUID PRIMARY KEY, tenant_id TEXT NOT NULL, device_id TEXT NOT NULL, token_prefix TEXT NOT NULL UNIQUE,
@@ -749,8 +1020,9 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   outbox_id UUID PRIMARY KEY, aggregate_type TEXT NOT NULL, aggregate_id TEXT NOT NULL, tenant_id TEXT NOT NULL,
   event_id TEXT NOT NULL UNIQUE, event_type TEXT NOT NULL, schema_version INTEGER NOT NULL, payload JSONB NOT NULL,
   status TEXT NOT NULL DEFAULT 'PENDING', attempt_count INTEGER NOT NULL DEFAULT 0, next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), published_at TIMESTAMPTZ, last_error TEXT
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), published_at TIMESTAMPTZ, last_failed_at TIMESTAMPTZ, last_error TEXT
 );
+ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS last_failed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(status,next_attempt_at,created_at);
 CREATE TABLE IF NOT EXISTS audit_events (
   audit_id UUID PRIMARY KEY, tenant_id TEXT, actor_type TEXT NOT NULL, actor_id TEXT NOT NULL, action TEXT NOT NULL,
@@ -758,6 +1030,14 @@ CREATE TABLE IF NOT EXISTS audit_events (
   metadata JSONB NOT NULL DEFAULT '{}', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_audit_tenant_time ON audit_events(tenant_id,created_at DESC);
+CREATE TABLE IF NOT EXISTS idempotency_records (
+  principal_id TEXT NOT NULL, tenant_scope TEXT NOT NULL, operation TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+  request_fingerprint TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('IN_PROGRESS','COMPLETED')),
+  response_status INTEGER, response_body JSONB, secret_response BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), expires_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY(principal_id,tenant_scope,operation,idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_expiry ON idempotency_records(expires_at);
 
 INSERT INTO device_types(device_type_id,display_name,category,description) VALUES
  ('delivery_drone','Delivery drone','MOBILE','Spatial delivery aircraft'),
@@ -772,6 +1052,7 @@ INSERT INTO capabilities(capability_id,display_name,description) VALUES
  ('capture_image','Capture image','Capture still imagery'),
  ('carry_payload','Carry payload','Carry a physical payload'),
  ('run_model','Run model','Execute an edge inference model'),
+ ('thermal_scan','Thermal scan','Capture thermal imagery or perform a thermal scan'),
  ('measure_temperature','Measure temperature','Report ambient temperature') ON CONFLICT DO NOTHING;
 
 -- Phase 3: durable task, assignment and command orchestration.
@@ -783,9 +1064,38 @@ CREATE TABLE IF NOT EXISTS tasks (
   version BIGINT NOT NULL DEFAULT 1, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   assigned_at TIMESTAMPTZ, started_at TIMESTAMPTZ, completed_at TIMESTAMPTZ, failed_at TIMESTAMPTZ,
   expires_at TIMESTAMPTZ NOT NULL, failure_reason TEXT,
+  next_evaluation_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), last_scheduling_attempt_at TIMESTAMPTZ,
+  scheduling_attempts INT NOT NULL DEFAULT 0, scheduling_reason TEXT,
   FOREIGN KEY(tenant_id,assigned_device_id) REFERENCES devices(tenant_id,device_id)
 );
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS next_evaluation_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS last_scheduling_attempt_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scheduling_attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scheduling_reason TEXT;
+-- Do not guess ownership for historical violations. An upgrade stops with
+-- actionable counts until an operator explicitly repairs or clears them.
+DO $$
+DECLARE invalid_devices BIGINT;
+DECLARE invalid_tasks BIGINT;
+BEGIN
+  SELECT COUNT(*) INTO invalid_devices FROM devices d JOIN projects p ON p.project_id=d.project_id
+    WHERE d.project_id IS NOT NULL AND d.tenant_id<>p.tenant_id;
+  SELECT COUNT(*) INTO invalid_tasks FROM tasks t JOIN projects p ON p.project_id=t.project_id
+    WHERE t.project_id IS NOT NULL AND t.tenant_id<>p.tenant_id;
+  IF invalid_devices>0 OR invalid_tasks>0 THEN
+    RAISE EXCEPTION 'cross-tenant project references detected (devices=%, tasks=%); repair ownership explicitly before applying tenant project constraints', invalid_devices, invalid_tasks;
+  END IF;
+END $$;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='fk_devices_tenant_project') THEN
+    ALTER TABLE devices ADD CONSTRAINT fk_devices_tenant_project FOREIGN KEY(tenant_id,project_id) REFERENCES projects(tenant_id,project_id);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='fk_tasks_tenant_project') THEN
+    ALTER TABLE tasks ADD CONSTRAINT fk_tasks_tenant_project FOREIGN KEY(tenant_id,project_id) REFERENCES projects(tenant_id,project_id);
+  END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant_status ON tasks(tenant_id,status,priority,created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_scheduling_due ON tasks(status,next_evaluation_at,priority,created_at,task_id) WHERE status='PENDING';
 
 CREATE TABLE IF NOT EXISTS device_assignments (
   assignment_id UUID PRIMARY KEY, tenant_id TEXT NOT NULL, device_id TEXT NOT NULL, task_id UUID NOT NULL REFERENCES tasks(task_id),
@@ -819,6 +1129,28 @@ CREATE TABLE IF NOT EXISTS command_attempts (
   gateway_id TEXT NOT NULL, ownership_epoch BIGINT NOT NULL, started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   completed_at TIMESTAMPTZ, result TEXT, error TEXT, UNIQUE(command_id,attempt_number)
 );
+```
+
+---
+
+## deployments\logs.ps1
+
+```
+param(
+  [ValidateSet('all','frontend','gateway','engine','postgres','redis','redpanda','postgres-migrate','kafka-init')]
+  [string]$Service = 'all',
+  [int]$Tail = 200,
+  [switch]$Follow
+)
+. (Join-Path $PSScriptRoot 'deployment-common.ps1')
+Initialize-DeploymentEnvironment
+Assert-DockerAvailable
+$compose = Get-ComposeArguments
+$arguments = @('logs', '--tail', "$Tail")
+if ($Follow) { $arguments += '--follow' }
+if ($Service -ne 'all') { $arguments += $Service }
+& docker @compose @arguments
+if ($LASTEXITCODE -ne 0) { throw 'Unable to read container logs.' }
 ```
 
 ---
@@ -1418,6 +1750,8 @@ $ErrorActionPreference = "Stop"
 $deploymentDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $backendDir = Resolve-Path (Join-Path $deploymentDir "..")
 $rootDir = Resolve-Path (Join-Path $backendDir "..")
+. (Join-Path $deploymentDir 'deployment-common.ps1')
+Initialize-DeploymentEnvironment
 
 & (Join-Path $deploymentDir "smoke-test.ps1")
 
@@ -1426,7 +1760,10 @@ try {
   go test ./...
   if ($LASTEXITCODE -ne 0) { throw "Unit reliability tests failed" }
   $env:REDIS_URL = "redis://127.0.0.1:6379/0"
-  $env:POSTGRES_URL = "postgres://polaris_user:polaris_password@127.0.0.1:5432/polaris_core?sslmode=disable"
+  $postgresUser = Get-DeploymentValue 'POSTGRES_USER' 'polaris_user'
+  $postgresDB = Get-DeploymentValue 'POSTGRES_DB' 'polaris_core'
+  $postgresPassword = [uri]::EscapeDataString((Get-DeploymentValue 'POSTGRES_PASSWORD' ''))
+  $env:POSTGRES_URL = "postgres://${postgresUser}:${postgresPassword}@127.0.0.1:5432/${postgresDB}?sslmode=disable"
   go test -count=1 -tags=integration -v ./internal/application/stream
   if ($LASTEXITCODE -ne 0) { throw "Live dependency reliability tests failed" }
 } finally { Pop-Location }
@@ -1518,6 +1855,146 @@ if ([int]$count -lt 1) {
 }
 
 Write-Host "PASS: Simulator -> Gateway -> Kafka -> Engine -> Redis -> PostgreSQL -> Dashboard ($smokeID, $($smokeResult.end_to_end_latency_ms) ms)"
+```
+
+---
+
+## deployments\start.ps1
+
+```
+param(
+  [switch]$Pull,
+  [switch]$NoBuild,
+  [int]$WaitTimeoutSeconds = 300
+)
+. (Join-Path $PSScriptRoot 'deployment-common.ps1')
+Initialize-DeploymentEnvironment
+Assert-DockerAvailable
+$compose = Get-ComposeArguments
+
+& docker @compose config --quiet
+if ($LASTEXITCODE -ne 0) { throw 'Resolved Compose configuration is invalid.' }
+if ($Pull) {
+  & docker @compose pull
+  if ($LASTEXITCODE -ne 0) { throw 'Image pull failed.' }
+}
+$up = @('up', '-d', '--wait', '--wait-timeout', "$WaitTimeoutSeconds")
+if (-not $NoBuild) { $up += '--build' }
+& docker @compose @up
+if ($LASTEXITCODE -ne 0) { throw 'Polaris did not become ready.' }
+
+$frontendPort = Get-DeploymentValue 'FRONTEND_PORT' '5173'
+$gatewayPort = Get-DeploymentValue 'GATEWAY_PORT' '6080'
+$enginePort = Get-DeploymentValue 'ENGINE_PORT' '6081'
+Write-Host 'PASS: Polaris containers are ready.'
+Write-Host "Dashboard:        http://localhost:$frontendPort"
+Write-Host "Gateway readiness: http://localhost:$gatewayPort/readyz"
+Write-Host "Engine readiness:  http://localhost:$enginePort/readyz"
+Write-Host "Credentials:       $script:EnvironmentFile (do not commit or share)"
+```
+
+---
+
+## deployments\status.ps1
+
+```
+. (Join-Path $PSScriptRoot 'deployment-common.ps1')
+Initialize-DeploymentEnvironment
+Assert-DockerAvailable
+$compose = Get-ComposeArguments
+& docker @compose ps
+if ($LASTEXITCODE -ne 0) { throw 'Unable to read Compose status.' }
+
+$frontendPort = Get-DeploymentValue 'FRONTEND_PORT' '5173'
+$gatewayPort = Get-DeploymentValue 'GATEWAY_PORT' '6080'
+$enginePort = Get-DeploymentValue 'ENGINE_PORT' '6081'
+foreach ($probe in @(
+  @{ Name='frontend'; Uri="http://127.0.0.1:$frontendPort/healthz" },
+  @{ Name='gateway'; Uri="http://127.0.0.1:$gatewayPort/readyz" },
+  @{ Name='engine'; Uri="http://127.0.0.1:$enginePort/readyz" }
+)) {
+  try {
+    $response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Uri $probe.Uri
+    Write-Host "$($probe.Name): HTTP $($response.StatusCode)"
+  } catch {
+    Write-Warning "$($probe.Name): unavailable ($($_.Exception.Message))"
+  }
+}
+```
+
+---
+
+## deployments\stop.ps1
+
+```
+param([switch]$RemoveVolumes)
+. (Join-Path $PSScriptRoot 'deployment-common.ps1')
+Initialize-DeploymentEnvironment
+Assert-DockerAvailable
+$compose = Get-ComposeArguments
+$down = @('down')
+if ($RemoveVolumes) {
+  Write-Warning 'Removing volumes permanently deletes Polaris PostgreSQL, Redis, and Redpanda data.'
+  $down += '--volumes'
+}
+& docker @compose @down
+if ($LASTEXITCODE -ne 0) { throw 'Compose shutdown failed.' }
+Write-Host $(if ($RemoveVolumes) { 'Polaris stopped and persistent volumes removed.' } else { 'Polaris stopped; persistent data was retained.' })
+```
+
+---
+
+## deployments\verify-deployment.ps1
+
+```
+param(
+  [switch]$SkipCodeChecks,
+  [switch]$SkipImageBuild,
+  [switch]$EndToEnd
+)
+. (Join-Path $PSScriptRoot 'deployment-common.ps1')
+Initialize-DeploymentEnvironment
+Assert-DockerAvailable
+$compose = Get-ComposeArguments
+$backendDir = Resolve-Path (Join-Path $PSScriptRoot '..')
+$frontendDir = Resolve-Path (Join-Path $PSScriptRoot '..\..\frontend')
+
+& docker @compose config --quiet
+if ($LASTEXITCODE -ne 0) { throw 'Resolved Compose configuration is invalid.' }
+Write-Host 'PASS: Compose configuration resolves with all required values.'
+
+if (-not $SkipCodeChecks) {
+  Push-Location $backendDir
+  try {
+    go test ./...
+    if ($LASTEXITCODE -ne 0) { throw 'Go tests failed.' }
+    go vet ./...
+    if ($LASTEXITCODE -ne 0) { throw 'Go vet failed.' }
+  } finally { Pop-Location }
+  Push-Location $frontendDir
+  try {
+    npm ci
+    if ($LASTEXITCODE -ne 0) { throw 'Frontend dependency installation failed.' }
+    npm audit --omit=dev --audit-level=high
+    if ($LASTEXITCODE -ne 0) { throw 'Frontend production dependency audit failed.' }
+    npm run build
+    if ($LASTEXITCODE -ne 0) { throw 'Frontend production build failed.' }
+  } finally { Pop-Location }
+  Write-Host 'PASS: backend and frontend code checks.'
+}
+
+if (-not $SkipImageBuild) {
+  & docker @compose build
+  if ($LASTEXITCODE -ne 0) { throw 'Container image build failed.' }
+  Write-Host 'PASS: all locally built container images.'
+}
+
+if ($EndToEnd) {
+  & (Join-Path $PSScriptRoot 'smoke-test.ps1')
+  if ($LASTEXITCODE -ne 0) { throw 'End-to-end Compose smoke test failed.' }
+}
+
+Write-Host 'PASS: Polaris deployment package verification completed.'
 ```
 
 ---
@@ -2074,19 +2551,17 @@ import (
 )
 
 func main() {
-	// 1. Initialize Config & Logger
+	// 1. CONFIGURATION & CORE ENGINE INITIALIZATION
 	cfg := config.Load()
 	logger.Init()
 	slog.Info("Booting Polaris v3.0 Spatial Engine...", "env", cfg.App.Env)
 
+	// In-memory primary spatial engine for base spatial queries
 	engine := spatial.NewEngine()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 2. Initialize Dependencies (Using the nested Config structs)
-	// redisConsumer, _ := stream.NewRedisConsumer(cfg.Redis.URL, engine)
-	// go redisConsumer.Start(ctx, "engine-node-1")
-
+	// 2. INFRASTRUCTURE DEPENDENCIES
 	kafkaBroker := os.Getenv("KAFKA_BROKER_URL")
 	if kafkaBroker == "" {
 		kafkaBroker = "localhost:9092"
@@ -2096,58 +2571,104 @@ func main() {
 	if err != nil {
 		panic("Cannot start engine without Redis: " + err.Error())
 	}
+
 	registryStore, err := repository.NewRegistryStore(cfg.DB.URL)
 	if err != nil {
 		panic("Cannot start registry: " + err.Error())
 	}
 	defer registryStore.Close()
+
+	// Ensure platform admin identity exists for internal operations
 	if err = registryStore.BootstrapPlatformAdmin(ctx, os.Getenv("DEV_PLATFORM_ADMIN_TOKEN")); err != nil {
 		panic("Cannot bootstrap development operator: " + err.Error())
 	}
+
+	// 3. EXTENSION REGISTRY & MOBILITY SUBSYSTEM SETUP
 	extensionRegistry := extension.NewRegistry()
 	mobilityCfg, err := mobilitymodule.LoadConfig()
 	if err != nil {
 		panic("Invalid Mobility configuration: " + err.Error())
 	}
+
 	var mobilityModule *mobilitymodule.Module
+	// StateFanout distributes consumed Kafka telemetry to multiple spatial indexes/projectors simultaneously
 	stateFanout := &stream.StateFanout{Primary: engine}
+
 	if mobilityCfg.Enabled {
+		// Initialize the high-performance mobility module (OSRM graphs, R-Trees, KD-Trees)
 		mobilityModule = mobilitymodule.New(mobilityCfg, mobilityRebuildLoader(redisClient, registryStore))
 		extensionRegistry.RegisterModule(mobilityModule)
+
 		if mobilityCfg.SpatialEnabled {
-			extensionRegistry.RegisterCandidateProvider(&matching.Provider{Spatial: mobilityModule.Spatial, Routing: mobilityModule, RawLimit: mobilityCfg.MaxRawCandidates, RoutedLimit: mobilityCfg.MaxRoutedCandidates, MaxRadius: mobilityCfg.MaxSearchRadiusMeters})
+			// Register spatial candidate matching provider (e.g., nearest vehicle discovery)
+			extensionRegistry.RegisterCandidateProvider(&matching.Provider{
+				Spatial:     mobilityModule.Spatial,
+				Routing:     mobilityModule,
+				RawLimit:    mobilityCfg.MaxRawCandidates,
+				RoutedLimit: mobilityCfg.MaxRoutedCandidates,
+				MaxRadius:   mobilityCfg.MaxSearchRadiusMeters,
+			})
 		}
-		extensionRegistry.RegisterTaskPlanner(&planning.Planner{SpatialState: mobilityModule.Spatial.Get, Routing: mobilityModule, MaxPlanAge: 2 * time.Minute})
+
+		// Register task planning algorithms
+		extensionRegistry.RegisterTaskPlanner(&planning.Planner{
+			SpatialState: mobilityModule.Spatial.Get,
+			Routing:      mobilityModule,
+			MaxPlanAge:   2 * time.Minute,
+		})
+
+		// Add mobility spatial projector to the incoming Kafka telemetry fanout pipeline
 		if mobilityCfg.SpatialEnabled {
-			stateFanout.Projections = append(stateFanout.Projections, &mobilitymodule.TelemetryProjector{Manager: mobilityModule.Spatial})
+			stateFanout.Projections = append(stateFanout.Projections, &mobilitymodule.TelemetryProjector{
+				Manager: mobilityModule.Spatial,
+			})
 		}
 	}
+	// Fallback default planner if no specialized planner matches
 	extensionRegistry.RegisterTaskPlanner(extension.DefaultTaskPlanner{})
+
 	if err = extensionRegistry.Start(ctx); err != nil {
 		panic("Cannot start capability modules: " + err.Error())
 	}
+
+	// 4. BACKGROUND PIPELINES & WORKERS
+	// Traffic Consumer: ingests real-time speed/congestion updates into road routing graph
 	var mobilityTraffic *mobilitymodule.TrafficConsumer
 	if mobilityModule != nil && mobilityModule.Traffic() != nil {
 		mobilityTraffic = mobilitymodule.NewTrafficConsumer(kafkaBroker, mobilityModule.Traffic(), mobilityCfg.TrafficRefreshInterval)
 		go mobilityTraffic.Start(ctx)
 	}
+
+	// Telemetry Stream Consumer: pulls telemetry from Kafka and projects state into in-memory indexes
 	kafkaConsumer := stream.NewKafkaConsumer(kafkaBroker, stateFanout, redisClient)
 	go kafkaConsumer.Start(ctx, "engine-node-1")
+
+	// Telemetry Archiver: batches telemetry from Kafka into PostgreSQL for historical storage
 	archiver, err := stream.NewKafkaPostgresArchiver(kafkaBroker, cfg.DB.URL)
 	if err != nil {
 		slog.Warn("Kafka/PostgreSQL Archiver offline", "error", err)
 	} else {
 		go archiver.Start(ctx)
 	}
+
+	// Transactional Outbox Relay: polls PostgreSQL outbox table and publishes domain events to Kafka
 	outboxRelay := outbox.New(registryStore, kafkaBroker, envInt("OUTBOX_BATCH_SIZE", 100), envDuration("OUTBOX_POLL_INTERVAL", 500*time.Millisecond))
 	go outboxRelay.Start(ctx)
+
+	// Orchestration & Command Management: handles device command lifecycles (dispatch, state, metrics)
 	orchestrationMetrics := orchestration.NewMetrics()
 	orchestrationService := orchestration.NewServiceWithRegistry(registryStore, redisClient, envInt("COMMAND_MAX_ATTEMPTS", 5), orchestrationMetrics, extensionRegistry)
 	ownershipStore := repository.NewConnectionOwnershipStore(redisClient, envDuration("CONNECTION_LEASE_TTL", 30*time.Second))
+
+	// Command Dispatcher: reads outgoing commands and sends them to the appropriate gateway node
 	commandDispatcher := dispatch.New(kafkaBroker, redisClient, ownershipStore)
 	go commandDispatcher.Start(ctx)
+
+	// Command Reconciler: recovers and retries stalled or unacknowledged device commands
 	commandReconciler := reconciliation.New(registryStore, orchestrationService, ownershipStore, envDuration("COMMAND_RECONCILE_INTERVAL", time.Second), envDuration("COMMAND_ACK_TIMEOUT", 5*time.Second))
 	go commandReconciler.Start(ctx)
+
+	// Connectivity Detector (Digital Twin): tracks device heartbeats, detects offline devices, evicts them from spatial indexing
 	connectivityDetector := twin.NewDetector(redisClient, kafkaBroker, envDuration("DEVICE_STALE_AFTER", 30*time.Second), envDuration("DEVICE_OFFLINE_AFTER", 90*time.Second), envDuration("OFFLINE_SCAN_INTERVAL", 10*time.Second))
 	if mobilityModule != nil {
 		connectivityDetector.SetTransitionHandler(func(tenant, device, status string) {
@@ -2156,6 +2677,7 @@ func main() {
 	}
 	go connectivityDetector.Start(ctx)
 
+	// Predictive Zone Strategy: analyzes fleet density to suggest rebalancing zones
 	predictiveStrategy, err := orchestrator.NewPredictiveZoneStrategy(cfg.DB.URL)
 	if err != nil {
 		slog.Warn("Predictive zone view offline", "error", err)
@@ -2163,7 +2685,7 @@ func main() {
 		defer predictiveStrategy.Close()
 	}
 
-	// 3. Setup Router
+	// 5. REST APIS & ROUTING
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
 	router.Use(gin.Recovery(), cors.New(cors.Config{
@@ -2176,7 +2698,10 @@ func main() {
 
 	api := router.Group("/api/v1")
 	{
+		// Registry API manages tenants, devices, credentials, and connection tickets
 		registryAPI := handler.NewRegistryAPI(registryStore, redisClient, envDuration("DEVICE_STALE_AFTER", 30*time.Second), envDuration("DEVICE_OFFLINE_AFTER", 90*time.Second), envDuration("CONNECTION_TICKET_TTL", 30*time.Second))
+		registryAPI.SetProjectionRebuilder(stream.NewProjectionRebuilder(registryStore, stream.NewRedisProjector(redisClient)))
+		registryAPI.SetOutboxRelay(outboxRelay)
 		if mobilityModule != nil && mobilityCfg.SpatialEnabled {
 			registryAPI.SetLifecycleHook(func(tenant, device, status string) {
 				if device == "" {
@@ -2189,21 +2714,23 @@ func main() {
 			})
 		}
 		registryAPI.Register(api)
+
+		// Orchestration API handles tasks, dispatches, and workflow commands
 		handler.NewOrchestrationAPI(registryStore, orchestrationService, orchestrationMetrics).Register(api, registryAPI)
+
+		// Protected query endpoints (require valid read credentials)
 		protected := api.Group("")
 		protected.Use(registryAPI.Middleware("read"))
 		protected.GET("/nodes/match", matchHandler.GetNearestNodes)
+
 		if mobilityModule != nil {
 			handler.NewMobilityAPI(mobilityModule.Spatial, mobilityModule, mobilityCfg.MaxRawCandidates).Register(protected)
 		}
-		protected.GET("/zones/predicted", func(c *gin.Context) {
-			if predictiveStrategy != nil {
-				c.JSON(200, gin.H{"status": "success", "data": predictiveStrategy.GetTargetZones(context.Background())})
-			} else {
-				c.JSON(200, gin.H{"status": "success", "data": []interface{}{}})
-			}
-		})
+
+		protected.GET("/zones/predicted", handler.PredictedZonesHandler(predictiveStrategy))
 	}
+
+	// Health and readiness probes inspecting all sub-components
 	router.GET("/healthz", func(c *gin.Context) {
 		if !kafkaConsumer.Healthy() || !commandDispatcher.Healthy() || (archiver != nil && !archiver.Healthy()) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unhealthy"})
@@ -2211,9 +2738,11 @@ func main() {
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "live"})
 	})
+
 	router.GET("/readyz", func(c *gin.Context) {
 		probeCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
+
 		if err := kafkaConsumer.Ready(probeCtx); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "kafka_or_redis", "error": err.Error()})
 			return
@@ -2226,15 +2755,32 @@ func main() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "registry", "error": err.Error()})
 			return
 		}
+		outboxState, err := registryStore.OutboxStatus(probeCtx, "")
+		if err != nil || !outboxRelay.Status().Running || outboxState.FailedCount > 0 {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "outbox", "failed_count": outboxState.FailedCount})
+			return
+		}
 		if err := archiver.Ready(probeCtx); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "postgres", "error": err.Error()})
 			return
 		}
+
 		dbStats := registryStore.DB.Stats()
-		c.JSON(http.StatusOK, gin.H{"status": "ready", "core": "READY", "modules": extensionRegistry.Status(probeCtx), "runtime": gin.H{"goroutines": runtime.NumGoroutine(), "db_open_connections": dbStats.OpenConnections, "db_in_use": dbStats.InUse, "db_idle": dbStats.Idle, "db_wait_count": dbStats.WaitCount}})
+		c.JSON(http.StatusOK, gin.H{
+			"status":  "ready",
+			"core":    "READY",
+			"modules": extensionRegistry.Status(probeCtx),
+			"runtime": gin.H{
+				"goroutines":          runtime.NumGoroutine(),
+				"db_open_connections": dbStats.OpenConnections,
+				"db_in_use":           dbStats.InUse,
+				"db_idle":             dbStats.Idle,
+				"db_wait_count":       dbStats.WaitCount,
+			},
+		})
 	})
 
-	// 4. Start Server with Graceful Shutdown
+	// 6. HTTP SERVER LAUNCH
 	port := ":" + cfg.Server.EnginePort
 	srv := &http.Server{Addr: port, Handler: router}
 
@@ -2245,6 +2791,7 @@ func main() {
 		}
 	}()
 
+	// 7. ORDERED GRACEFUL SHUTDOWN
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
@@ -2253,8 +2800,11 @@ func main() {
 	ctxShutdown, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
 
+	// Stop HTTP listeners first to halt incoming traffic
 	srv.Shutdown(ctxShutdown)
-	cancel() // Stops background context (workers)
+	cancel() // Signal background worker contexts to stop
+
+	// Drain capability modules and streaming consumers cleanly
 	if err := extensionRegistry.Close(ctxShutdown); err != nil {
 		slog.Error("Capability module shutdown failed", "error", err)
 	}
@@ -2286,6 +2836,7 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 	}
 	return fallback
 }
+
 func envInt(key string, fallback int) int {
 	if raw := os.Getenv(key); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil {
@@ -2403,35 +2954,60 @@ import (
 )
 
 func main() {
+	// 1. CONFIGURATION & LOGGING
+	// Loads environment variables/flags and initializes structured JSON/text logging.
 	cfg := config.Load()
 	logger.Init()
 	slog.Info("Booting Polaris v3.0 API Gateway...")
+
+	// 2. INFRASTRUCTURE CLIENTS SETUP
+	// Kafka is the durable ingress buffer where all raw telemetry is published.
 	kafkaBroker := getEnvFallback("KAFKA_BROKER_URL", "localhost:9092")
 	kafkaPublisher := repository.NewKafkaEventPublisher(kafkaBroker)
 	defer kafkaPublisher.Close()
+
+	// Redis client used for health checks and lease tracking.
 	redisOptions, err := redis.ParseURL(cfg.Redis.URL)
 	if err != nil {
 		panic("invalid Redis URL: " + err.Error())
 	}
 	healthRedis := redis.NewClient(redisOptions)
 	defer healthRedis.Close()
+
+	// PostgreSQL Registry store used for authenticating incoming device connection tokens/tenants.
 	registryStore, err := repository.NewRegistryStore(cfg.DB.URL)
 	if err != nil {
 		panic("Cannot start authenticated gateway without registry: " + err.Error())
 	}
 	defer registryStore.Close()
 
+	// 3. REAL-TIME DASHBOARD BROADCASTER
+	// Subscribes to Redis Pub/Sub topic "spatial:updates" and broadcasts live updates to frontend WebSockets.
 	dashboardRegistry := handler.NewDashboardRegistry()
-	go startDashboardSubscriber(cfg.Redis.URL, dashboardRegistry)
-	orchestrationMetrics := orchestration.NewMetrics()
-	connectionManager := handler.NewDeviceConnectionManager(getEnvFallback("GATEWAY_ID", "gateway-1"), getDurationFallback("CONNECTION_LEASE_TTL", 30*time.Second), healthRedis, registryStore, orchestrationMetrics)
 	subscriberCtx, stopSubscriber := context.WithCancel(context.Background())
 	defer stopSubscriber()
+	dashboardSubscriber := repository.NewResilientRedisSubscriber(healthRedis, "spatial:updates")
+	go startDashboardSubscriber(subscriberCtx, dashboardSubscriber, dashboardRegistry)
+
+	// 4. DEVICE CONNECTION & LEASE MANAGEMENT
+	// Tracks active WebSocket connections per gateway instance using distributed leases in Redis.
+	orchestrationMetrics := orchestration.NewMetrics()
+	connectionManager := handler.NewDeviceConnectionManager(
+		getEnvFallback("GATEWAY_ID", "gateway-1"),
+		getDurationFallback("CONNECTION_LEASE_TTL", 30*time.Second),
+		healthRedis,
+		registryStore,
+		orchestrationMetrics,
+	)
+	// Listens for cross-gateway routing commands targeting devices held by this gateway instance.
 	go connectionManager.StartSubscriber(subscriberCtx)
 
+	// 5. HTTP & WEBSOCKET ROUTING (GIN ENGINE)
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
 	router.Use(gin.Recovery())
+
+	// Global CORS middleware for web clients
 	router.Use(func(c *gin.Context) {
 		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
 		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -2443,21 +3019,32 @@ func main() {
 		c.Next()
 	})
 
-	// The gateway owns connection state only. Accepted telemetry is
-	// synchronously appended to Kafka, the durable ingress boundary.
+	// Ingestion handler upgrades HTTP to WebSocket for IoT devices and pushes data directly to Kafka.
 	ingestionHandler := handler.NewIngestionHandler(kafkaPublisher, registryStore, connectionManager)
 	dashboardHandler := handler.NewDashboardHandler(dashboardRegistry, registryStore)
+
+	// Ingress WebSocket routes
 	router.GET("/ws/telemetry", ingestionHandler.HandleIoTConnection)
 	router.GET("/ws/dashboard", dashboardHandler.HandleWebConnection)
+
+	// Gateway Metrics endpoints
 	api := router.Group("/api/v1")
 	api.GET("/metrics/connections", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"active_uplinks": ingestionHandler.GetActiveConnectionsCount()})
 	})
-	api.GET("/metrics/orchestration", func(c *gin.Context) { c.JSON(http.StatusOK, orchestrationMetrics.Snapshot()) })
-	router.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "live"}) })
+	api.GET("/metrics/orchestration", func(c *gin.Context) {
+		c.JSON(http.StatusOK, orchestrationMetrics.Snapshot())
+	})
+
+	// Kubernetes Liveness and Readiness probes
+	router.GET("/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "live"})
+	})
 	router.GET("/readyz", func(c *gin.Context) {
 		probeCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 		defer cancel()
+
+		// Verify Kafka, Redis, and Postgres are alive before marking gateway ready for traffic.
 		if err := kafkaPublisher.Ready(probeCtx, kafkaBroker); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "kafka", "error": err.Error()})
 			return
@@ -2466,14 +3053,33 @@ func main() {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "redis", "error": err.Error()})
 			return
 		}
+		if !dashboardSubscriber.Healthy() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "dashboard_subscriber", "subscriber": dashboardSubscriber.State()})
+			return
+		}
+		if !connectionManager.SubscriberHealthy() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "command_subscriber", "subscriber": connectionManager.SubscriberState()})
+			return
+		}
 		if err := registryStore.DB.PingContext(probeCtx); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "dependency": "registry", "error": err.Error()})
 			return
 		}
+
 		dbStats := registryStore.DB.Stats()
-		c.JSON(http.StatusOK, gin.H{"status": "ready", "runtime": gin.H{"goroutines": runtime.NumGoroutine(), "db_open_connections": dbStats.OpenConnections, "db_in_use": dbStats.InUse, "db_idle": dbStats.Idle, "db_wait_count": dbStats.WaitCount}})
+		c.JSON(http.StatusOK, gin.H{
+			"status": "ready",
+			"runtime": gin.H{
+				"goroutines":          runtime.NumGoroutine(),
+				"db_open_connections": dbStats.OpenConnections,
+				"db_in_use":           dbStats.InUse,
+				"db_idle":             dbStats.Idle,
+				"db_wait_count":       dbStats.WaitCount,
+			},
+		})
 	})
 
+	// 6. SERVER START & GRACEFUL SHUTDOWN
 	port := ":" + cfg.Server.GatewayPort
 	srv := &http.Server{Addr: port, Handler: router}
 	go func() {
@@ -2482,11 +3088,15 @@ func main() {
 			slog.Error("Server failed", "error", err)
 		}
 	}()
+
+	// Intercept OS termination signals for clean WebSocket teardown
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
+
 	slog.Warn("Shutdown signal received. Draining WebSockets...")
 	stopSubscriber()
+
 	ctxShutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctxShutdown); err != nil {
@@ -2495,15 +3105,9 @@ func main() {
 	slog.Info("Gateway safely terminated.")
 }
 
-func startDashboardSubscriber(redisURL string, dashboardRegistry *handler.DashboardRegistry) {
-	opts, _ := redis.ParseURL(redisURL)
-	client := redis.NewClient(opts)
-	defer client.Close()
-	pubsub := client.Subscribe(context.Background(), "spatial:updates")
-	defer pubsub.Close()
-	for msg := range pubsub.Channel() {
-		dashboardRegistry.BroadcastToUIs(msg.Payload)
-	}
+// Background Redis subscriber forwarding real-time coordinates to connected web dashboards.
+func startDashboardSubscriber(ctx context.Context, subscriber *repository.ResilientRedisSubscriber, dashboardRegistry *handler.DashboardRegistry) {
+	subscriber.Run(ctx, func(msg *redis.Message) { dashboardRegistry.BroadcastToUIs(msg.Payload) })
 }
 
 func getEnvFallback(key, fallback string) string {
@@ -4573,6 +5177,7 @@ type DashboardHandler struct {
 	upgrader      websocket.Upgrader
 	authenticator DashboardAuthenticator
 }
+
 type DashboardAuthenticator interface {
 	ResolveOperator(context.Context, string) (auth.OperatorPrincipal, error)
 	ConsumeOperatorTicket(context.Context, string) (auth.OperatorPrincipal, error)
@@ -4631,6 +5236,7 @@ func (h *DashboardHandler) HandleWebConnection(c *gin.Context) {
 		}
 	}()
 }
+
 func (h *DashboardHandler) authenticate(c *gin.Context) (auth.OperatorPrincipal, error) {
 	if ticket := c.Query("ticket"); ticket != "" {
 		return h.authenticator.ConsumeOperatorTicket(c.Request.Context(), ticket)
@@ -4689,21 +5295,31 @@ func (s *deviceSession) close(code int, reason string) {
 }
 
 type DeviceConnectionManager struct {
-	mu        sync.RWMutex
-	sessions  map[string]*deviceSession
-	gatewayID string
-	lease     time.Duration
-	owners    *repository.ConnectionOwnershipStore
-	store     *repository.RegistryStore
-	redis     *redis.Client
-	metrics   *orchestration.Metrics
+	mu         sync.RWMutex
+	sessions   map[string]*deviceSession
+	gatewayID  string
+	lease      time.Duration
+	owners     *repository.ConnectionOwnershipStore
+	store      *repository.RegistryStore
+	redis      *redis.Client
+	metrics    *orchestration.Metrics
+	subscriber *repository.ResilientRedisSubscriber
 }
 
 func NewDeviceConnectionManager(gatewayID string, lease time.Duration, redisClient *redis.Client, store *repository.RegistryStore, metrics *orchestration.Metrics) *DeviceConnectionManager {
 	if gatewayID == "" {
 		gatewayID = "gateway-1"
 	}
-	return &DeviceConnectionManager{sessions: map[string]*deviceSession{}, gatewayID: gatewayID, lease: lease, owners: repository.NewConnectionOwnershipStore(redisClient, lease), store: store, redis: redisClient, metrics: metrics}
+	return &DeviceConnectionManager{
+		sessions:   map[string]*deviceSession{},
+		gatewayID:  gatewayID,
+		lease:      lease,
+		owners:     repository.NewConnectionOwnershipStore(redisClient, lease),
+		store:      store,
+		redis:      redisClient,
+		metrics:    metrics,
+		subscriber: repository.NewResilientRedisSubscriber(redisClient, repository.GatewayCommandChannel(gatewayID)),
+	}
 }
 
 func deviceKey(tenant, device string) string { return tenant + ":" + device }
@@ -4847,8 +5463,6 @@ func (m *DeviceConnectionManager) ReconcileDevice(ctx context.Context, tenant, d
 }
 
 func (m *DeviceConnectionManager) StartSubscriber(ctx context.Context) {
-	pubsub := m.redis.Subscribe(ctx, repository.GatewayCommandChannel(m.gatewayID))
-	defer pubsub.Close()
 	const workers = 16
 	queues := make([]chan command.Envelope, workers)
 	var workerWG sync.WaitGroup
@@ -4870,10 +5484,10 @@ func (m *DeviceConnectionManager) StartSubscriber(ctx context.Context) {
 		}
 		workerWG.Wait()
 	}()
-	for message := range pubsub.Channel() {
+	m.subscriber.Run(ctx, func(message *redis.Message) {
 		var envelope command.Envelope
 		if json.Unmarshal([]byte(message.Payload), &envelope) != nil || envelope.FrameType != "COMMAND" {
-			continue
+			return
 		}
 		if envelope.DeliveryObservation != nil {
 			envelope.DeliveryObservation.GatewayReceivedAt = time.Now().UTC()
@@ -4883,13 +5497,244 @@ func (m *DeviceConnectionManager) StartSubscriber(ctx context.Context) {
 		select {
 		case queues[int(h.Sum32())%len(queues)] <- envelope:
 		case <-ctx.Done():
-			return
 		}
-	}
+	})
+}
+
+func (m *DeviceConnectionManager) SubscriberHealthy() bool { return m.subscriber.Healthy() }
+
+func (m *DeviceConnectionManager) SubscriberState() repository.RedisSubscriberState {
+	return m.subscriber.State()
 }
 
 func (m *DeviceConnectionManager) OwnershipStore() *repository.ConnectionOwnershipStore {
 	return m.owners
+}
+```
+
+---
+
+## internal\adapter\handler\idempotency.go
+
+```
+package handler
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"regexp"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
+	"github.com/gin-gonic/gin"
+)
+
+var idempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+
+type idempotencyGuard struct {
+	store                             *repository.RegistryStore
+	principal, tenant, operation, key string
+	secret, claimed, completed        bool
+}
+
+func beginIdempotency(c *gin.Context, store *repository.RegistryStore, tenant, operation string, request any, secret bool) (*idempotencyGuard, bool) {
+	key := c.GetHeader("Idempotency-Key")
+	guard := &idempotencyGuard{store: store, tenant: tenant, operation: operation, key: key, secret: secret}
+	if key == "" {
+		return guard, true
+	}
+	if !idempotencyKeyPattern.MatchString(key) {
+		apiError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key must contain 1-128 safe characters")
+		return nil, false
+	}
+	principal, ok := Principal(c)
+	if !ok {
+		apiError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Operator API key is required")
+		return nil, false
+	}
+	guard.principal = principal.APIKeyID
+	canonical, err := json.Marshal(request)
+	if err != nil {
+		apiError(c, 400, "INVALID_REQUEST", "Request cannot be canonicalized")
+		return nil, false
+	}
+	digest := sha256.Sum256(canonical)
+	claimed, replay, err := store.BeginIdempotency(c.Request.Context(), guard.principal, tenant, operation, key, hex.EncodeToString(digest[:]), 24*time.Hour)
+	if err != nil {
+		switch {
+		case errors.Is(err, repository.ErrIdempotencyConflict):
+			apiError(c, 409, "IDEMPOTENCY_CONFLICT", err.Error())
+		case errors.Is(err, repository.ErrIdempotencyInProgress):
+			apiError(c, 409, "REQUEST_IN_PROGRESS", err.Error())
+		case errors.Is(err, repository.ErrSecretReplay):
+			apiError(c, 409, "SECRET_ALREADY_ISSUED", "The one-time secret was already issued and cannot be replayed")
+		default:
+			apiError(c, 500, "IDEMPOTENCY_ERROR", "Idempotency state could not be established")
+		}
+		return nil, false
+	}
+	guard.claimed = claimed
+	if !claimed {
+		var data any
+		if len(replay.ResponseBody) > 0 && json.Unmarshal(replay.ResponseBody, &data) != nil {
+			apiError(c, 500, "IDEMPOTENCY_ERROR", "Stored response is invalid")
+			return nil, false
+		}
+		apiData(c, replay.ResponseStatus, data)
+		return nil, false
+	}
+	return guard, true
+}
+
+func (g *idempotencyGuard) Complete(c *gin.Context, status int, data any) bool {
+	if g == nil || g.key == "" {
+		return true
+	}
+	if err := g.store.CompleteIdempotency(c.Request.Context(), g.principal, g.tenant, g.operation, g.key, status, data, g.secret); err != nil {
+		apiError(c, 500, "IDEMPOTENCY_ERROR", "Mutation succeeded but its replay record could not be finalized")
+		return false
+	}
+	g.completed = true
+	return true
+}
+
+func (g *idempotencyGuard) Abort() {
+	if g == nil || g.key == "" || !g.claimed || g.completed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	g.store.AbortIdempotency(ctx, g.principal, g.tenant, g.operation, g.key)
+}
+```
+
+---
+
+## internal\adapter\handler\idempotency_integration_test.go
+
+```
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
+	"github.com/Akashpg-M/polaris/backend/internal/application/orchestration"
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestHTTPIdempotencyReplaysGeneratedIDAndProtectsSecret(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	store, err := repository.NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	tenant, actor := "b007-"+auth.NewID(), auth.NewID()
+	raw, prefix, hash, _ := auth.GenerateToken("op")
+	defer func() {
+		store.DB.ExecContext(ctx, `DELETE FROM idempotency_records WHERE principal_id=$1`, actor)
+		store.DB.ExecContext(ctx, `DELETE FROM outbox_events WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM audit_events WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM device_credentials WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM tasks WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM devices WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM projects WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM operator_api_keys WHERE api_key_id=$1`, actor)
+		store.DB.ExecContext(ctx, `DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}()
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO operator_api_keys(api_key_id,tenant_id,name,token_prefix,token_hash,role,status) VALUES($1,$2,'admin',$3,$4,'TENANT_ADMIN','ACTIVE')`, actor, tenant, prefix, hash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO devices(tenant_id,device_id,device_type_id,display_name,lifecycle_status) VALUES($1,'device','connected_vehicle','device','ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	api := NewRegistryAPI(store, nil, time.Second, time.Second, time.Second)
+	group := r.Group("/api/v1")
+	api.Register(group)
+	metrics := orchestration.NewMetrics()
+	unavailableRedis := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: 25 * time.Millisecond, ReadTimeout: 25 * time.Millisecond, WriteTimeout: 25 * time.Millisecond, MaxRetries: 0})
+	defer unavailableRedis.Close()
+	NewOrchestrationAPI(store, orchestration.NewService(store, unavailableRedis, 3, metrics), metrics).Register(group, api)
+	request := func(path, body, key string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+raw)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", key)
+		r.ServeHTTP(w, req)
+		return w
+	}
+	first := request("/api/v1/projects", `{"name":"stable"}`, "project-key")
+	second := request("/api/v1/projects", `{"name":"stable"}`, "project-key")
+	if first.Code != 201 || second.Code != 201 {
+		t.Fatalf("project statuses=%d/%d bodies=%s / %s", first.Code, second.Code, first.Body, second.Body)
+	}
+	var a, b struct {
+		Data struct {
+			ProjectID string `json:"project_id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(first.Body.Bytes(), &a) != nil || json.Unmarshal(second.Body.Bytes(), &b) != nil || a.Data.ProjectID == "" || a.Data.ProjectID != b.Data.ProjectID {
+		t.Fatalf("project replay mismatch: %s / %s", first.Body, second.Body)
+	}
+	conflict := request("/api/v1/projects", `{"name":"different"}`, "project-key")
+	if conflict.Code != http.StatusConflict {
+		t.Fatalf("payload conflict=%d %s", conflict.Code, conflict.Body)
+	}
+	credential := request("/api/v1/devices/device/credentials", `{}`, "secret-key")
+	replayedSecret := request("/api/v1/devices/device/credentials", `{}`, "secret-key")
+	if credential.Code != 201 || replayedSecret.Code != http.StatusConflict {
+		t.Fatalf("secret statuses=%d/%d bodies=%s / %s", credential.Code, replayedSecret.Code, credential.Body, replayedSecret.Body)
+	}
+	var count int
+	if err = store.DB.GetContext(ctx, &count, `SELECT COUNT(*) FROM device_credentials WHERE tenant_id=$1 AND device_id='device'`, tenant); err != nil || count != 1 {
+		t.Fatalf("credential count=%d err=%v", count, err)
+	}
+	taskBody := `{"task_type":"CAPTURE_IMAGE","priority":"NORMAL","target":{}}`
+	firstTask := request("/api/v1/tasks", taskBody, "task-key")
+	secondTask := request("/api/v1/tasks", taskBody, "task-key")
+	if firstTask.Code != 201 || secondTask.Code != 201 {
+		t.Fatalf("task statuses=%d/%d bodies=%s / %s", firstTask.Code, secondTask.Code, firstTask.Body, secondTask.Body)
+	}
+	var firstTaskData, secondTaskData struct {
+		Data struct {
+			Task struct {
+				TaskID string `json:"task_id"`
+			} `json:"task"`
+			Scheduling struct {
+				Status string `json:"status"`
+			} `json:"scheduling"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(firstTask.Body.Bytes(), &firstTaskData) != nil || json.Unmarshal(secondTask.Body.Bytes(), &secondTaskData) != nil || firstTaskData.Data.Task.TaskID == "" || firstTaskData.Data.Task.TaskID != secondTaskData.Data.Task.TaskID || firstTaskData.Data.Scheduling.Status != "DEFERRED" {
+		t.Fatalf("task replay mismatch: %s / %s", firstTask.Body, secondTask.Body)
+	}
+	if err = store.DB.GetContext(ctx, &count, `SELECT COUNT(*) FROM tasks WHERE tenant_id=$1`, tenant); err != nil || count != 1 {
+		t.Fatalf("task count=%d err=%v", count, err)
+	}
 }
 ```
 
@@ -5241,6 +6086,75 @@ func (h *MatchHandler) GetNearestNodes(c *gin.Context) {
 
 ---
 
+## internal\adapter\handler\me_test.go
+
+```
+package handler
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/gin-gonic/gin"
+)
+
+func meRouter(principal auth.OperatorPrincipal) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	api := &RegistryAPI{}
+	r.GET("/me", func(c *gin.Context) { c.Set(operatorPrincipalKey, principal) }, api.me)
+	return r
+}
+
+func TestMeReturnsAuthoritativeRoleTenantAndPermissions(t *testing.T) {
+	for _, role := range []auth.Role{auth.TenantAdmin, auth.Operator, auth.Viewer} {
+		r := meRouter(auth.OperatorPrincipal{APIKeyID: "principal", TenantID: "tenant-a", Role: role})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/me", nil))
+		var response struct {
+			Data struct {
+				PrincipalID string    `json:"principal_id"`
+				Role        auth.Role `json:"role"`
+				Scope       string    `json:"scope"`
+				TenantID    string    `json:"tenant_id"`
+				Permissions []string  `json:"permissions"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != http.StatusOK || response.Data.PrincipalID != "principal" || response.Data.Role != role || response.Data.Scope != "TENANT" || response.Data.TenantID != "tenant-a" || len(response.Data.Permissions) == 0 {
+			t.Fatalf("role=%s response=%s", role, w.Body.String())
+		}
+	}
+}
+
+func TestMeKeepsPlatformTenantSelectionSeparate(t *testing.T) {
+	r := meRouter(auth.OperatorPrincipal{APIKeyID: "platform", Role: auth.PlatformAdmin})
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/me", nil)
+	req.Header.Set("X-Tenant-ID", "tenant-a")
+	r.ServeHTTP(w, req)
+	var response struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Data["scope"] != "GLOBAL" || response.Data["selected_tenant_id"] != "tenant-a" {
+		t.Fatalf("response=%s", w.Body.String())
+	}
+	if _, exists := response.Data["tenant_id"]; exists {
+		t.Fatalf("platform identity claimed tenant membership: %s", w.Body.String())
+	}
+}
+```
+
+---
+
 ## internal\adapter\handler\mobility_api.go
 
 ```
@@ -5365,6 +6279,48 @@ func routingError(c *gin.Context, err error) {
 
 ---
 
+## internal\adapter\handler\operator_key_policy_test.go
+
+```
+package handler
+
+import (
+	"testing"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/Akashpg-M/polaris/backend/internal/core/registry"
+)
+
+func TestOperatorKeyHierarchy(t *testing.T) {
+	tenantA, tenantB := "tenant-a", "tenant-b"
+	platform := auth.OperatorPrincipal{Role: auth.PlatformAdmin}
+	admin := auth.OperatorPrincipal{APIKeyID: "admin", TenantID: tenantA, Role: auth.TenantAdmin}
+	if !canIssueOperatorRole(platform, nil, auth.PlatformAdmin) || !canIssueOperatorRole(platform, &tenantA, auth.TenantAdmin) {
+		t.Fatal("platform hierarchy rejected allowed role")
+	}
+	if canIssueOperatorRole(platform, nil, auth.Operator) || canIssueOperatorRole(platform, &tenantA, auth.PlatformAdmin) {
+		t.Fatal("platform accepted inconsistent role scope")
+	}
+	if !canIssueOperatorRole(admin, &tenantA, auth.Operator) || !canIssueOperatorRole(admin, &tenantA, auth.Viewer) {
+		t.Fatal("tenant admin cannot issue subordinate role")
+	}
+	if canIssueOperatorRole(admin, &tenantA, auth.TenantAdmin) || canIssueOperatorRole(admin, &tenantB, auth.Viewer) {
+		t.Fatal("tenant admin escalation/cross-tenant issue allowed")
+	}
+	if !canManageOperatorKey(admin, registry.OperatorKeyMetadata{APIKeyID: "viewer", TenantID: &tenantA, Role: string(auth.Viewer)}) {
+		t.Fatal("tenant admin cannot manage viewer")
+	}
+	if canManageOperatorKey(admin, registry.OperatorKeyMetadata{APIKeyID: "other-admin", TenantID: &tenantA, Role: string(auth.TenantAdmin)}) || canManageOperatorKey(admin, registry.OperatorKeyMetadata{APIKeyID: "viewer", TenantID: &tenantB, Role: string(auth.Viewer)}) {
+		t.Fatal("tenant admin managed peer or cross-tenant key")
+	}
+	if !canManageOperatorKey(admin, registry.OperatorKeyMetadata{APIKeyID: "admin", TenantID: &tenantA, Role: string(auth.TenantAdmin)}) {
+		t.Fatal("tenant admin cannot rotate/revoke itself")
+	}
+}
+```
+
+---
+
 ## internal\adapter\handler\orchestration_api.go
 
 ```
@@ -5374,7 +6330,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
@@ -5462,9 +6417,26 @@ func (a *OrchestrationAPI) createTask(c *gin.Context) {
 	if in.ExpiresAt != nil {
 		expiresAt = in.ExpiresAt.UTC()
 	}
+	canonicalRequest := struct {
+		ProjectID     *string               `json:"project_id,omitempty"`
+		TaskType      string                `json:"task_type"`
+		Priority      string                `json:"priority"`
+		Requirements  taskcore.Requirements `json:"requirements"`
+		Target        json.RawMessage       `json:"target"`
+		ExpiresAt     *time.Time            `json:"expires_at,omitempty"`
+		CorrelationID string                `json:"correlation_id,omitempty"`
+	}{in.ProjectID, in.TaskType, in.Priority, in.Requirements, in.Target, in.ExpiresAt, c.GetHeader("X-Correlation-ID")}
+	guard, proceed := beginIdempotency(c, a.store, tenant, "create_task", canonicalRequest, false)
+	if !proceed {
+		return
+	}
+	defer guard.Abort()
 	result, err := a.service.CreateTask(c, tenant, principal, RequestID(c), orchestration.CreateTaskInput{ProjectID: in.ProjectID, TaskType: in.TaskType, Priority: in.Priority, Requirements: in.Requirements, Target: in.Target, ExpiresAt: expiresAt, CorrelationID: c.GetHeader("X-Correlation-ID")})
 	if err != nil {
 		orchestrationError(c, err)
+		return
+	}
+	if !guard.Complete(c, http.StatusCreated, result) {
 		return
 	}
 	apiData(c, http.StatusCreated, result)
@@ -5476,13 +6448,28 @@ func (a *OrchestrationAPI) listTasks(c *gin.Context) {
 		apiError(c, 400, "TENANT_REQUIRED", "Tenant scope is required")
 		return
 	}
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
-	result, err := a.store.ListTasks(c, tenant, limit, c.Query("cursor"), c.Query("status"), c.Query("device_id"))
+	limit, err := strictLimit(c, 50, 100)
+	if err != nil {
+		return
+	}
+	cursor, err := requestedCursor(c, "tasks", tenant)
+	if err != nil {
+		return
+	}
+	result, err := a.store.ListTasks(c, tenant, limit+1, cursor, c.Query("status"), c.Query("device_id"))
 	if err != nil {
 		orchestrationError(c, err)
 		return
 	}
-	apiData(c, 200, result)
+	hasMore := len(result) > limit
+	if hasMore {
+		result = result[:limit]
+	}
+	last := ""
+	if len(result) > 0 {
+		last = result[len(result)-1].TaskID
+	}
+	apiData(c, 200, collection(result, "tasks", tenant, last, hasMore))
 }
 
 func (a *OrchestrationAPI) getTask(c *gin.Context) {
@@ -5535,13 +6522,28 @@ func (a *OrchestrationAPI) listCommands(c *gin.Context) {
 		apiError(c, 400, "TENANT_REQUIRED", "Tenant scope is required")
 		return
 	}
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
-	result, err := a.store.ListCommands(c, tenant, limit, c.Query("cursor"), c.Query("status"), c.Query("task_id"), c.Query("device_id"))
+	limit, err := strictLimit(c, 50, 100)
+	if err != nil {
+		return
+	}
+	cursor, err := requestedCursor(c, "commands", tenant)
+	if err != nil {
+		return
+	}
+	result, err := a.store.ListCommands(c, tenant, limit+1, cursor, c.Query("status"), c.Query("task_id"), c.Query("device_id"))
 	if err != nil {
 		orchestrationError(c, err)
 		return
 	}
-	apiData(c, 200, result)
+	hasMore := len(result) > limit
+	if hasMore {
+		result = result[:limit]
+	}
+	last := ""
+	if len(result) > 0 {
+		last = result[len(result)-1].CommandID
+	}
+	apiData(c, 200, collection(result, "commands", tenant, last, hasMore))
 }
 
 func (a *OrchestrationAPI) getCommand(c *gin.Context) {
@@ -5585,6 +6587,357 @@ func (a *OrchestrationAPI) cancelCommand(c *gin.Context) {
 
 ---
 
+## internal\adapter\handler\pagination.go
+
+```
+package handler
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/gin-gonic/gin"
+)
+
+type cursorPayload struct {
+	Kind   string `json:"k"`
+	Tenant string `json:"t"`
+	Value  string `json:"v"`
+	MAC    string `json:"m"`
+}
+
+func cursorKey() []byte {
+	v := os.Getenv("PAGINATION_CURSOR_SECRET")
+	if v == "" {
+		v = "polaris-local-cursor-v1"
+	}
+	return []byte(v)
+}
+func signCursor(kind, tenant, value string) string {
+	m := hmac.New(sha256.New, cursorKey())
+	_, _ = m.Write([]byte(kind + "\x00" + tenant + "\x00" + value))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+func encodeCursor(kind, tenant, value string) string {
+	if value == "" {
+		return ""
+	}
+	v := cursorPayload{Kind: kind, Tenant: tenant, Value: value, MAC: signCursor(kind, tenant, value)}
+	raw, _ := json.Marshal(v)
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+func decodeCursor(raw, kind, tenant string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return "", err
+	}
+	var v cursorPayload
+	if json.Unmarshal(b, &v) != nil || v.Kind != kind || v.Tenant != tenant || !hmac.Equal([]byte(v.MAC), []byte(signCursor(v.Kind, v.Tenant, v.Value))) {
+		return "", errors.New("invalid cursor")
+	}
+	return v.Value, nil
+}
+func strictLimit(c *gin.Context, def, max int) (int, error) {
+	raw := c.DefaultQuery("limit", strconv.Itoa(def))
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 1 || v > max {
+		apiError(c, http.StatusBadRequest, "INVALID_LIMIT", "limit must be between 1 and "+strconv.Itoa(max))
+		return 0, errors.New("invalid limit")
+	}
+	return v, nil
+}
+func requestedCursor(c *gin.Context, kind, tenant string) (string, error) {
+	v, err := decodeCursor(c.Query("cursor"), kind, tenant)
+	if err != nil {
+		apiError(c, http.StatusBadRequest, "INVALID_CURSOR", "cursor is invalid for this collection and tenant")
+	}
+	return v, err
+}
+func collection(items interface{}, kind, tenant, last string, hasMore bool) gin.H {
+	next := ""
+	if hasMore {
+		next = encodeCursor(kind, tenant, last)
+	}
+	return gin.H{"items": items, "next_cursor": next, "has_more": hasMore}
+}
+func mapID(v interface{}) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case []byte:
+		return string(x)
+	default:
+		return ""
+	}
+}
+func auditCursor(v map[string]interface{}) string {
+	var at string
+	switch x := v["created_at"].(type) {
+	case time.Time:
+		at = x.UTC().Format(time.RFC3339Nano)
+	case string:
+		at = x
+	}
+	if at == "" {
+		return ""
+	}
+	return at + "|" + mapID(v["audit_id"])
+}
+```
+
+---
+
+## internal\adapter\handler\pagination_test.go
+
+```
+package handler
+
+import (
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+)
+
+func TestCursorIsOpaqueTenantBoundAndTamperEvident(t *testing.T) {
+	t.Setenv("PAGINATION_CURSOR_SECRET", "test-secret")
+	raw := encodeCursor("devices", "tenant-a", "device-2")
+	if raw == "" || raw == "device-2" {
+		t.Fatal("cursor is not opaque")
+	}
+	value, err := decodeCursor(raw, "devices", "tenant-a")
+	if err != nil || value != "device-2" {
+		t.Fatalf("value=%s err=%v", value, err)
+	}
+	for _, test := range []struct{ raw, kind, tenant string }{{raw + "x", "devices", "tenant-a"}, {raw, "tasks", "tenant-a"}, {raw, "devices", "tenant-b"}} {
+		if _, err = decodeCursor(test.raw, test.kind, test.tenant); err == nil {
+			t.Fatalf("accepted invalid cursor %+v", test)
+		}
+	}
+}
+func TestStrictLimitRejectsInvalidValues(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, value := range []string{"0", "101", "abc", "-1"} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/?limit="+value, nil)
+		if _, err := strictLimit(c, 50, 100); err == nil || w.Code != 400 {
+			t.Fatalf("value=%s code=%d err=%v", value, w.Code, err)
+		}
+	}
+}
+```
+
+---
+
+## internal\adapter\handler\predicted_zones_test.go
+
+```
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/Akashpg-M/polaris/backend/internal/application/orchestrator"
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/gin-gonic/gin"
+)
+
+type predictedZoneStub struct {
+	tenant string
+	err    error
+	done   <-chan struct{}
+}
+
+func (s *predictedZoneStub) GetTargetZones(ctx context.Context, tenant string) ([]orchestrator.Zone, error) {
+	s.tenant = tenant
+	if s.done != nil {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return []orchestrator.Zone{{ID: "zone", TenantID: tenant}}, s.err
+}
+
+func predictedRouter(principal auth.OperatorPrincipal, provider PredictedZoneProvider) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/zones", func(c *gin.Context) {
+		c.Set(operatorPrincipalKey, principal)
+		c.Next()
+	}, PredictedZonesHandler(provider))
+	return r
+}
+
+func TestPredictedZonesUsesAuthoritativeTenant(t *testing.T) {
+	provider := &predictedZoneStub{}
+	r := predictedRouter(auth.OperatorPrincipal{TenantID: "tenant-a", Role: auth.Viewer}, provider)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/zones?tenant_id=tenant-b", nil))
+	if w.Code != http.StatusOK || provider.tenant != "tenant-a" {
+		t.Fatalf("status=%d provider tenant=%q", w.Code, provider.tenant)
+	}
+	var body struct {
+		Data []orchestrator.Zone `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || len(body.Data) != 1 || body.Data[0].TenantID != "tenant-a" {
+		t.Fatalf("unexpected response: %s (%v)", w.Body.String(), err)
+	}
+}
+
+func TestPredictedZonesRequiresPlatformTenant(t *testing.T) {
+	provider := &predictedZoneStub{}
+	r := predictedRouter(auth.OperatorPrincipal{Role: auth.PlatformAdmin}, provider)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/zones", nil))
+	if w.Code != http.StatusBadRequest || provider.tenant != "" {
+		t.Fatalf("status=%d provider tenant=%q", w.Code, provider.tenant)
+	}
+}
+
+func TestPredictedZonesPropagatesCancellation(t *testing.T) {
+	provider := &predictedZoneStub{done: make(chan struct{})}
+	r := predictedRouter(auth.OperatorPrincipal{TenantID: "tenant-a", Role: auth.Viewer}, provider)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/zones", nil).WithContext(ctx))
+	if w.Code != http.StatusServiceUnavailable || !errors.Is(context.Canceled, context.Canceled) {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+```
+
+---
+
+## internal\adapter\handler\project_tenant_integration_test.go
+
+```
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
+	"github.com/Akashpg-M/polaris/backend/internal/application/orchestration"
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/Akashpg-M/polaris/backend/internal/core/registry"
+	taskcore "github.com/Akashpg-M/polaris/backend/internal/core/task"
+	"github.com/gin-gonic/gin"
+)
+
+func TestProjectTenantIntegrityAtRepositoryAndHTTPBoundaries(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	store, err := repository.NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	suffix := auth.NewID()
+	tenantA, tenantB := "b003-a-"+suffix, "b003-b-"+suffix
+	projectA, projectB, actor := auth.NewID(), auth.NewID(), auth.NewID()
+	raw, prefix, hash, err := auth.GenerateToken("op")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func() {
+		store.DB.ExecContext(ctx, `DELETE FROM outbox_events WHERE tenant_id IN($1,$2)`, tenantA, tenantB)
+		store.DB.ExecContext(ctx, `DELETE FROM audit_events WHERE tenant_id IN($1,$2)`, tenantA, tenantB)
+		store.DB.ExecContext(ctx, `DELETE FROM tasks WHERE tenant_id IN($1,$2)`, tenantA, tenantB)
+		store.DB.ExecContext(ctx, `DELETE FROM devices WHERE tenant_id IN($1,$2)`, tenantA, tenantB)
+		store.DB.ExecContext(ctx, `DELETE FROM projects WHERE tenant_id IN($1,$2)`, tenantA, tenantB)
+		store.DB.ExecContext(ctx, `DELETE FROM operator_api_keys WHERE api_key_id=$1`, actor)
+		store.DB.ExecContext(ctx, `DELETE FROM tenants WHERE tenant_id IN($1,$2)`, tenantA, tenantB)
+	}
+	defer cleanup()
+	for _, tenant := range []string{tenantA, tenantB} {
+		if _, err = store.DB.ExecContext(ctx, `INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO operator_api_keys(api_key_id,tenant_id,name,token_prefix,token_hash,role,status) VALUES($1,$2,'test',$3,$4,'TENANT_ADMIN','ACTIVE')`, actor, tenantA, prefix, hash); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []struct{ id, tenant string }{{projectA, tenantA}, {projectB, tenantB}} {
+		if _, err = store.DB.ExecContext(ctx, `INSERT INTO projects(project_id,tenant_id,name) VALUES($1,$2,$3)`, p.id, p.tenant, p.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	good := registry.Device{TenantID: tenantA, DeviceID: "repo-good", ProjectID: &projectA, DeviceTypeID: "connected_vehicle", DisplayName: "good", LifecycleStatus: "REGISTERED", Metadata: json.RawMessage(`{}`)}
+	if err = store.CreateDevice(ctx, good, actor, "request"); err != nil {
+		t.Fatal(err)
+	}
+	bad := good
+	bad.DeviceID = "repo-bad"
+	bad.ProjectID = &projectB
+	if err = store.CreateDevice(ctx, bad, actor, "request"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("cross-tenant device error=%v", err)
+	}
+	goodTask := taskcore.Task{TaskID: auth.NewID(), TenantID: tenantA, ProjectID: &projectA, TaskType: "CAPTURE_IMAGE", Priority: "NORMAL", Requirements: json.RawMessage(`{}`), Target: json.RawMessage(`{}`), CorrelationID: auth.NewID(), CreatedBy: actor, ExpiresAt: time.Now().Add(time.Minute)}
+	if err = store.CreateTask(ctx, goodTask, actor, "request"); err != nil {
+		t.Fatal(err)
+	}
+	badTask := goodTask
+	badTask.TaskID = auth.NewID()
+	badTask.ProjectID = &projectB
+	if err = store.CreateTask(ctx, badTask, actor, "request"); !errors.Is(err, repository.ErrNotFound) {
+		t.Fatalf("cross-tenant task error=%v", err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	group := r.Group("/api/v1")
+	registryAPI := NewRegistryAPI(store, nil, time.Second, time.Second, time.Second)
+	registryAPI.Register(group)
+	orchestrationService := orchestration.NewService(store, nil, 3, orchestration.NewMetrics())
+	NewOrchestrationAPI(store, orchestrationService, orchestration.NewMetrics()).Register(group, registryAPI)
+	request := func(path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+raw)
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		return w
+	}
+	deviceResponse := request("/api/v1/devices", `{"device_id":"http-bad","project_id":"`+projectB+`","device_type_id":"connected_vehicle","display_name":"bad"}`)
+	if deviceResponse.Code != http.StatusNotFound {
+		t.Fatalf("device HTTP status=%d body=%s", deviceResponse.Code, deviceResponse.Body)
+	}
+	taskResponse := request("/api/v1/tasks", `{"project_id":"`+projectB+`","task_type":"CAPTURE_IMAGE","priority":"NORMAL","target":{},"expires_at":"`+time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)+`"}`)
+	if taskResponse.Code != http.StatusNotFound {
+		t.Fatalf("task HTTP status=%d body=%s", taskResponse.Code, taskResponse.Body)
+	}
+}
+```
+
+---
+
 ## internal\adapter\handler\registry_api.go
 
 ```
@@ -5600,6 +6953,9 @@ import (
 	"time"
 
 	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
+	"github.com/Akashpg-M/polaris/backend/internal/application/orchestrator"
+	"github.com/Akashpg-M/polaris/backend/internal/application/outbox"
+	"github.com/Akashpg-M/polaris/backend/internal/application/stream"
 	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
 	"github.com/Akashpg-M/polaris/backend/internal/core/registry"
 	"github.com/gin-gonic/gin"
@@ -5638,9 +6994,39 @@ type RegistryAPI struct {
 	redis                               *redis.Client
 	staleAfter, offlineAfter, ticketTTL time.Duration
 	lifecycleHook                       func(tenant, device, status string)
+	projectionRebuilder                 *stream.ProjectionRebuilder
+	outboxRelay                         *outbox.Relay
+}
+
+type PredictedZoneProvider interface {
+	GetTargetZones(context.Context, string) ([]orchestrator.Zone, error)
+}
+
+func PredictedZonesHandler(provider PredictedZoneProvider) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		tenant, ok := tenantFor(c)
+		if !ok {
+			apiError(c, http.StatusBadRequest, "TENANT_REQUIRED", "Tenant scope is required")
+			return
+		}
+		if provider == nil {
+			apiError(c, http.StatusServiceUnavailable, "PREDICTION_UNAVAILABLE", "Predicted zones are unavailable")
+			return
+		}
+		zones, err := provider.GetTargetZones(c.Request.Context(), tenant)
+		if err != nil {
+			apiError(c, http.StatusServiceUnavailable, "PREDICTION_UNAVAILABLE", "Predicted zones are unavailable")
+			return
+		}
+		apiData(c, http.StatusOK, zones)
+	}
 }
 
 func (a *RegistryAPI) SetLifecycleHook(fn func(tenant, device, status string)) { a.lifecycleHook = fn }
+func (a *RegistryAPI) SetProjectionRebuilder(rebuilder *stream.ProjectionRebuilder) {
+	a.projectionRebuilder = rebuilder
+}
+func (a *RegistryAPI) SetOutboxRelay(relay *outbox.Relay) { a.outboxRelay = relay }
 
 func NewRegistryAPI(store *repository.RegistryStore, redisClient *redis.Client, staleAfter, offlineAfter, ticketTTL time.Duration) *RegistryAPI {
 	return &RegistryAPI{store: store, redis: redisClient, staleAfter: staleAfter, offlineAfter: offlineAfter, ticketTTL: ticketTTL}
@@ -5683,6 +7069,8 @@ func registryError(c *gin.Context, err error) {
 		apiError(c, 409, "CONFLICT", "Resource already exists")
 	case errors.Is(err, repository.ErrInvalidTransition):
 		apiError(c, 409, "INVALID_LIFECYCLE_TRANSITION", "Lifecycle transition is not allowed")
+	case errors.Is(err, repository.ErrForbidden):
+		apiError(c, 403, "FORBIDDEN", "Operation is not permitted")
 	default:
 		apiError(c, 500, "INTERNAL_ERROR", "Registry operation failed")
 	}
@@ -5703,6 +7091,11 @@ func tenantFor(c *gin.Context) (string, bool) {
 }
 
 func (a *RegistryAPI) Register(r *gin.RouterGroup) {
+	r.GET("/me", a.Middleware("read"), a.me)
+	r.POST("/operator-keys", a.Middleware("mutate"), a.issueOperatorKey)
+	r.GET("/operator-keys", a.Middleware("mutate"), a.listOperatorKeys)
+	r.POST("/operator-keys/:api_key_id/revoke", a.Middleware("mutate"), a.revokeOperatorKey)
+	r.POST("/operator-keys/:api_key_id/rotate", a.Middleware("mutate"), a.rotateOperatorKey)
 	r.POST("/tenants", a.Middleware("mutate"), a.createTenant)
 	r.GET("/tenants/:tenant_id", a.Middleware("read"), a.getTenant)
 	r.PATCH("/tenants/:tenant_id", a.Middleware("mutate"), a.patchTenant)
@@ -5730,6 +7123,265 @@ func (a *RegistryAPI) Register(r *gin.RouterGroup) {
 	r.GET("/twins", a.Middleware("read"), a.listTwins)
 	r.GET("/audit-events", a.Middleware("audit"), a.listAudit)
 	r.POST("/dashboard-ticket", a.Middleware("read"), a.dashboardTicket)
+	r.POST("/admin/projections/redis/rebuild", a.Middleware("admin_retry"), a.rebuildRedisProjection)
+	r.GET("/admin/outbox/status", a.Middleware("admin_retry"), a.outboxStatus)
+	r.POST("/admin/outbox/:outbox_id/retry", a.Middleware("admin_retry"), a.retryOutbox)
+}
+
+func (a *RegistryAPI) outboxStatus(c *gin.Context) {
+	p, _ := Principal(c)
+	tenant := p.TenantID
+	if p.Role == auth.PlatformAdmin {
+		tenant = c.Query("tenant_id")
+	}
+	v, err := a.store.OutboxStatus(c.Request.Context(), tenant)
+	if err != nil {
+		registryError(c, err)
+		return
+	}
+	result := gin.H{"durable": v}
+	if a.outboxRelay != nil {
+		result["relay"] = a.outboxRelay.Status()
+	}
+	apiData(c, http.StatusOK, result)
+}
+func (a *RegistryAPI) retryOutbox(c *gin.Context) {
+	p, _ := Principal(c)
+	tenant := p.TenantID
+	if p.Role == auth.PlatformAdmin {
+		tenant = c.Query("tenant_id")
+	}
+	if err := a.store.RetryFailedOutbox(c.Request.Context(), tenant, c.Param("outbox_id"), p.APIKeyID, RequestID(c)); err != nil {
+		registryError(c, err)
+		return
+	}
+	apiData(c, http.StatusAccepted, gin.H{"outbox_id": c.Param("outbox_id"), "status": "PENDING"})
+}
+
+func (a *RegistryAPI) rebuildRedisProjection(c *gin.Context) {
+	principal, _ := Principal(c)
+	var in struct {
+		TenantID  string `json:"tenant_id"`
+		DeviceID  string `json:"device_id"`
+		BatchSize int    `json:"batch_size"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		apiError(c, http.StatusBadRequest, "INVALID_REQUEST", "A valid JSON rebuild request is required")
+		return
+	}
+	if principal.Role != auth.PlatformAdmin {
+		if in.TenantID != "" && in.TenantID != principal.TenantID {
+			apiError(c, http.StatusForbidden, "FORBIDDEN", "Tenant scope is not permitted")
+			return
+		}
+		in.TenantID = principal.TenantID
+	}
+	if in.DeviceID != "" && in.TenantID == "" {
+		apiError(c, http.StatusBadRequest, "TENANT_REQUIRED", "Device rebuild requires tenant scope")
+		return
+	}
+	if in.BatchSize != 0 && (in.BatchSize < 1 || in.BatchSize > 1000) {
+		apiError(c, http.StatusBadRequest, "INVALID_REQUEST", "batch_size must be between 1 and 1000")
+		return
+	}
+	if a.projectionRebuilder == nil {
+		apiError(c, http.StatusServiceUnavailable, "PROJECTION_REBUILD_UNAVAILABLE", "Projection rebuild is unavailable")
+		return
+	}
+	report, err := a.projectionRebuilder.Rebuild(c.Request.Context(), in.TenantID, in.DeviceID, in.BatchSize)
+	if err != nil {
+		apiError(c, http.StatusServiceUnavailable, "PROJECTION_REBUILD_FAILED", "Projection rebuild failed")
+		return
+	}
+	if in.TenantID != "" {
+		_ = a.store.Audit(c.Request.Context(), in.TenantID, principal.APIKeyID, "REDIS_PROJECTION_REBUILT", "projection", in.DeviceID, RequestID(c), "SUCCESS")
+	}
+	apiData(c, http.StatusOK, report)
+}
+
+func operatorRole(value string) (auth.Role, bool) {
+	role := auth.Role(value)
+	switch role {
+	case auth.PlatformAdmin, auth.TenantAdmin, auth.Operator, auth.Viewer:
+		return role, true
+	default:
+		return "", false
+	}
+}
+
+func canIssueOperatorRole(principal auth.OperatorPrincipal, tenant *string, role auth.Role) bool {
+	if principal.Role == auth.PlatformAdmin {
+		return (role == auth.PlatformAdmin && tenant == nil) || (role != auth.PlatformAdmin && tenant != nil && *tenant != "")
+	}
+	return principal.Role == auth.TenantAdmin && tenant != nil && *tenant == principal.TenantID && (role == auth.Operator || role == auth.Viewer)
+}
+
+func canManageOperatorKey(principal auth.OperatorPrincipal, target registry.OperatorKeyMetadata) bool {
+	if principal.Role == auth.PlatformAdmin {
+		return true
+	}
+	if principal.Role != auth.TenantAdmin || target.TenantID == nil || *target.TenantID != principal.TenantID {
+		return false
+	}
+	return target.Role == string(auth.Operator) || target.Role == string(auth.Viewer) || target.APIKeyID == principal.APIKeyID
+}
+
+func (a *RegistryAPI) issueOperatorKey(c *gin.Context) {
+	principal, _ := Principal(c)
+	var in struct {
+		TenantID  string     `json:"tenant_id"`
+		Name      string     `json:"name"`
+		Role      string     `json:"role"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}
+	if c.ShouldBindJSON(&in) != nil || strings.TrimSpace(in.Name) == "" {
+		apiError(c, 400, "INVALID_REQUEST", "name and a valid role are required")
+		return
+	}
+	role, ok := operatorRole(in.Role)
+	if !ok {
+		apiError(c, 400, "INVALID_REQUEST", "role is not supported")
+		return
+	}
+	var tenant *string
+	if principal.Role == auth.TenantAdmin {
+		if in.TenantID != "" && in.TenantID != principal.TenantID {
+			apiError(c, 404, "NOT_FOUND", "Resource was not found")
+			return
+		}
+		value := principal.TenantID
+		tenant = &value
+	} else if in.TenantID != "" {
+		value := in.TenantID
+		tenant = &value
+	}
+	if !canIssueOperatorRole(principal, tenant, role) {
+		apiError(c, 403, "FORBIDDEN", "Role or tenant scope escalation is not permitted")
+		return
+	}
+	if in.ExpiresAt != nil && !in.ExpiresAt.After(time.Now()) {
+		apiError(c, 400, "INVALID_REQUEST", "expires_at must be in the future")
+		return
+	}
+	scope := "GLOBAL"
+	if tenant != nil {
+		scope = *tenant
+	}
+	guard, proceed := beginIdempotency(c, a.store, scope, "issue_operator_key", in, true)
+	if !proceed {
+		return
+	}
+	defer guard.Abort()
+	metadata, secret, err := a.store.IssueOperatorKey(c, tenant, strings.TrimSpace(in.Name), role, in.ExpiresAt, principal.APIKeyID, RequestID(c))
+	if err != nil {
+		registryError(c, err)
+		return
+	}
+	data := gin.H{"api_key": metadata, "secret": secret}
+	if !guard.Complete(c, http.StatusCreated, gin.H{"api_key": metadata}) {
+		return
+	}
+	apiData(c, http.StatusCreated, data)
+}
+
+func (a *RegistryAPI) listOperatorKeys(c *gin.Context) {
+	principal, _ := Principal(c)
+	var tenant *string
+	if principal.Role == auth.TenantAdmin {
+		value := principal.TenantID
+		tenant = &value
+	} else if requested := strings.TrimSpace(c.Query("tenant_id")); requested != "" {
+		tenant = &requested
+	}
+	scope := "GLOBAL"
+	if tenant != nil {
+		scope = *tenant
+	}
+	limit, err := strictLimit(c, 50, 100)
+	if err != nil {
+		return
+	}
+	cursor, err := requestedCursor(c, "operator_keys", scope)
+	if err != nil {
+		return
+	}
+	keys, err := a.store.ListOperatorKeysPage(c, tenant, limit+1, cursor)
+	if err != nil {
+		registryError(c, err)
+		return
+	}
+	hasMore := len(keys) > limit
+	if hasMore {
+		keys = keys[:limit]
+	}
+	last := ""
+	if len(keys) > 0 {
+		last = keys[len(keys)-1].APIKeyID
+	}
+	apiData(c, http.StatusOK, collection(keys, "operator_keys", scope, last, hasMore))
+}
+
+func (a *RegistryAPI) revokeOperatorKey(c *gin.Context) {
+	principal, _ := Principal(c)
+	target, err := a.store.GetOperatorKey(c, c.Param("api_key_id"))
+	if err != nil {
+		registryError(c, err)
+		return
+	}
+	if !canManageOperatorKey(principal, target) {
+		apiError(c, 404, "NOT_FOUND", "Resource was not found")
+		return
+	}
+	if err = a.store.RevokeOperatorKey(c, target.APIKeyID, principal.APIKeyID, RequestID(c)); err != nil {
+		registryError(c, err)
+		return
+	}
+	apiData(c, http.StatusOK, gin.H{"api_key_id": target.APIKeyID, "status": "REVOKED"})
+}
+
+func (a *RegistryAPI) rotateOperatorKey(c *gin.Context) {
+	principal, _ := Principal(c)
+	target, err := a.store.GetOperatorKey(c, c.Param("api_key_id"))
+	if err != nil {
+		registryError(c, err)
+		return
+	}
+	if !canManageOperatorKey(principal, target) {
+		apiError(c, 404, "NOT_FOUND", "Resource was not found")
+		return
+	}
+	scope := "GLOBAL"
+	if target.TenantID != nil {
+		scope = *target.TenantID
+	}
+	guard, proceed := beginIdempotency(c, a.store, scope, "rotate_operator_key:"+target.APIKeyID, gin.H{"api_key_id": target.APIKeyID}, true)
+	if !proceed {
+		return
+	}
+	defer guard.Abort()
+	metadata, secret, err := a.store.RotateOperatorKey(c, target.APIKeyID, principal.APIKeyID, RequestID(c))
+	if err != nil {
+		registryError(c, err)
+		return
+	}
+	data := gin.H{"api_key": metadata, "secret": secret}
+	if !guard.Complete(c, http.StatusCreated, gin.H{"api_key": metadata}) {
+		return
+	}
+	apiData(c, http.StatusCreated, data)
+}
+
+func (a *RegistryAPI) me(c *gin.Context) {
+	p, _ := Principal(c)
+	data := gin.H{"principal_id": p.APIKeyID, "role": p.Role, "scope": "TENANT", "tenant_id": p.TenantID, "permissions": auth.PermissionNames(p.Role)}
+	if p.Role == auth.PlatformAdmin {
+		data["scope"] = "GLOBAL"
+		delete(data, "tenant_id")
+		if tenant, ok := tenantFor(c); ok {
+			data["selected_tenant_id"] = tenant
+		}
+	}
+	apiData(c, http.StatusOK, data)
 }
 
 func (a *RegistryAPI) createTenant(c *gin.Context) {
@@ -5747,12 +7399,20 @@ func (a *RegistryAPI) createTenant(c *gin.Context) {
 		apiError(c, 400, "INVALID_REQUEST", "tenant_id and display_name are required")
 		return
 	}
+	guard, proceed := beginIdempotency(c, a.store, in.TenantID, "create_tenant", in, false)
+	if !proceed {
+		return
+	}
+	defer guard.Abort()
 	t := registry.Tenant{TenantID: in.TenantID, DisplayName: in.DisplayName, Status: "ACTIVE", Metadata: jsonOrEmptyRaw(in.Metadata)}
 	if err := a.store.CreateTenant(c, t, p.APIKeyID, RequestID(c)); err != nil {
 		registryError(c, err)
 		return
 	}
-	apiData(c, 201, t)
+	if !guard.Complete(c, http.StatusCreated, t) {
+		return
+	}
+	apiData(c, http.StatusCreated, t)
 }
 func (a *RegistryAPI) getTenant(c *gin.Context) {
 	p, _ := Principal(c)
@@ -5813,12 +7473,20 @@ func (a *RegistryAPI) createProject(c *gin.Context) {
 		apiError(c, 400, "INVALID_REQUEST", "name is required")
 		return
 	}
+	guard, proceed := beginIdempotency(c, a.store, tenant, "create_project", in, false)
+	if !proceed {
+		return
+	}
+	defer guard.Abort()
 	v := registry.Project{ProjectID: auth.NewID(), TenantID: tenant, Name: in.Name, Description: in.Description, Status: "ACTIVE", Metadata: jsonOrEmptyRaw(in.Metadata)}
 	if err := a.store.CreateProject(c, v, p.APIKeyID, RequestID(c)); err != nil {
 		registryError(c, err)
 		return
 	}
-	apiData(c, 201, v)
+	if !guard.Complete(c, http.StatusCreated, v) {
+		return
+	}
+	apiData(c, http.StatusCreated, v)
 }
 func (a *RegistryAPI) listProjects(c *gin.Context) {
 	tenant, ok := tenantFor(c)
@@ -5826,12 +7494,28 @@ func (a *RegistryAPI) listProjects(c *gin.Context) {
 		apiError(c, 400, "TENANT_REQUIRED", "Tenant scope is required")
 		return
 	}
-	v, err := a.store.ListProjects(c, tenant)
+	limit, err := strictLimit(c, 50, 100)
+	if err != nil {
+		return
+	}
+	cursor, err := requestedCursor(c, "projects", tenant)
+	if err != nil {
+		return
+	}
+	v, err := a.store.ListProjectsPage(c, tenant, limit+1, cursor)
 	if err != nil {
 		registryError(c, err)
 		return
 	}
-	apiData(c, 200, v)
+	hasMore := len(v) > limit
+	if hasMore {
+		v = v[:limit]
+	}
+	last := ""
+	if len(v) > 0 {
+		last = v[len(v)-1].ProjectID
+	}
+	apiData(c, 200, collection(v, "projects", tenant, last, hasMore))
 }
 func (a *RegistryAPI) getProject(c *gin.Context) {
 	tenant, ok := tenantFor(c)
@@ -5892,12 +7576,20 @@ func (a *RegistryAPI) createDevice(c *gin.Context) {
 		apiError(c, 400, "INVALID_REQUEST", "device_id, device_type_id and display_name are required")
 		return
 	}
+	guard, proceed := beginIdempotency(c, a.store, tenant, "create_device", in, false)
+	if !proceed {
+		return
+	}
+	defer guard.Abort()
 	v := registry.Device{TenantID: tenant, DeviceID: in.DeviceID, ProjectID: in.ProjectID, DeviceTypeID: in.DeviceTypeID, DisplayName: in.DisplayName, LifecycleStatus: "REGISTERED", Metadata: jsonOrEmptyRaw(in.Metadata)}
 	if err := a.store.CreateDevice(c, v, p.APIKeyID, RequestID(c)); err != nil {
 		registryError(c, err)
 		return
 	}
-	apiData(c, 201, v)
+	if !guard.Complete(c, http.StatusCreated, v) {
+		return
+	}
+	apiData(c, http.StatusCreated, v)
 }
 func (a *RegistryAPI) listDevices(c *gin.Context) {
 	tenant, ok := tenantFor(c)
@@ -5905,13 +7597,28 @@ func (a *RegistryAPI) listDevices(c *gin.Context) {
 		apiError(c, 400, "TENANT_REQUIRED", "Tenant scope is required")
 		return
 	}
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
-	v, err := a.store.ListDevices(c, tenant, limit, c.Query("cursor"), c.Query("project_id"), c.Query("device_type"), c.Query("lifecycle_status"), c.Query("capability"))
+	limit, err := strictLimit(c, 50, 100)
+	if err != nil {
+		return
+	}
+	cursor, err := requestedCursor(c, "devices", tenant)
+	if err != nil {
+		return
+	}
+	v, err := a.store.ListDevices(c, tenant, limit+1, cursor, c.Query("project_id"), c.Query("device_type"), c.Query("lifecycle_status"), c.Query("capability"))
 	if err != nil {
 		registryError(c, err)
 		return
 	}
-	apiData(c, 200, v)
+	hasMore := len(v) > limit
+	if hasMore {
+		v = v[:limit]
+	}
+	last := ""
+	if len(v) > 0 {
+		last = v[len(v)-1].DeviceID
+	}
+	apiData(c, 200, collection(v, "devices", tenant, last, hasMore))
 }
 func (a *RegistryAPI) getDevice(c *gin.Context) {
 	tenant, ok := tenantFor(c)
@@ -6013,21 +7720,49 @@ func (a *RegistryAPI) removeCapability(c *gin.Context) {
 func (a *RegistryAPI) issueCredential(c *gin.Context) {
 	tenant, _ := tenantFor(c)
 	p, _ := Principal(c)
+	request := gin.H{"device_id": c.Param("device_id")}
+	guard, proceed := beginIdempotency(c, a.store, tenant, "issue_device_credential:"+c.Param("device_id"), request, true)
+	if !proceed {
+		return
+	}
+	defer guard.Abort()
 	meta, raw, err := a.store.IssueCredential(c, tenant, c.Param("device_id"), p.APIKeyID, RequestID(c), nil)
 	if err != nil {
 		registryError(c, err)
 		return
 	}
-	apiData(c, 201, gin.H{"credential": meta, "secret": raw})
+	data := gin.H{"credential": meta, "secret": raw}
+	if !guard.Complete(c, http.StatusCreated, gin.H{"credential": meta}) {
+		return
+	}
+	apiData(c, http.StatusCreated, data)
 }
 func (a *RegistryAPI) listCredentials(c *gin.Context) {
 	tenant, _ := tenantFor(c)
-	v, err := a.store.ListCredentials(c, tenant, c.Param("device_id"))
+	device := c.Param("device_id")
+	scope := tenant + ":" + device
+	limit, err := strictLimit(c, 50, 100)
+	if err != nil {
+		return
+	}
+	cursor, err := requestedCursor(c, "credentials", scope)
+	if err != nil {
+		return
+	}
+	v, err := a.store.ListCredentialsPage(c, tenant, device, limit+1, cursor)
 	if err != nil {
 		registryError(c, err)
 		return
 	}
-	apiData(c, 200, v)
+	hasMore := len(v) > limit
+	if hasMore {
+		v = v[:limit]
+	}
+	last := ""
+	if len(v) > 0 {
+		last = v[len(v)-1].CredentialID
+	}
+	apiData(c, 200, collection(v, "credentials", scope, last, hasMore))
 }
 func (a *RegistryAPI) revokeCredential(c *gin.Context) {
 	tenant, _ := tenantFor(c)
@@ -6048,12 +7783,21 @@ func (a *RegistryAPI) rotateCredential(c *gin.Context) {
 		apiError(c, 400, "INVALID_REQUEST", "credential_id is required")
 		return
 	}
+	guard, proceed := beginIdempotency(c, a.store, tenant, "rotate_device_credential:"+c.Param("device_id"), in, true)
+	if !proceed {
+		return
+	}
+	defer guard.Abort()
 	meta, raw, err := a.store.RotateCredential(c, tenant, c.Param("device_id"), in.CredentialID, p.APIKeyID, RequestID(c))
 	if err != nil {
 		registryError(c, err)
 		return
 	}
-	apiData(c, 201, gin.H{"credential": meta, "secret": raw})
+	data := gin.H{"credential": meta, "secret": raw}
+	if !guard.Complete(c, http.StatusCreated, gin.H{"credential": meta}) {
+		return
+	}
+	apiData(c, http.StatusCreated, data)
 }
 func (a *RegistryAPI) connectionTicket(c *gin.Context) {
 	tenant, _ := tenantFor(c)
@@ -6129,6 +7873,47 @@ func (a *RegistryAPI) twin(ctx context.Context, tenant, id string) (gin.H, error
 	}
 	return gin.H{"tenant_id": tenant, "device_id": id, "device": device, "capabilities": caps, "reported_state": reported, "components": components, "desired_state": nil, "connectivity": gin.H{"status": status, "last_seen_at": last}}, nil
 }
+func (a *RegistryAPI) hydrateTwins(ctx context.Context, tenant string, devices []registry.Device) ([]gin.H, error) {
+	ids := make([]string, len(devices))
+	for i, d := range devices {
+		ids[i] = d.DeviceID
+	}
+	caps, err := a.store.ListCapabilitiesForDevices(ctx, tenant, ids)
+	if err != nil {
+		return nil, err
+	}
+	pipe := a.redis.Pipeline()
+	commands := make([]*redis.MapStringStringCmd, len(devices))
+	for i, d := range devices {
+		commands[i] = pipe.HGetAll(ctx, "polaris:twin:"+tenant+":"+d.DeviceID)
+	}
+	if _, err = pipe.Exec(ctx); err != nil && err != redis.Nil {
+		return nil, err
+	}
+	out := make([]gin.H, 0, len(devices))
+	for i, d := range devices {
+		state, readErr := commands[i].Result()
+		if readErr != nil && readErr != redis.Nil {
+			return nil, readErr
+		}
+		status, last := connectivity(state["last_seen_at"], a.staleAfter, a.offlineAfter)
+		var reported interface{}
+		if raw := state["reported_state"]; raw != "" {
+			_ = json.Unmarshal([]byte(raw), &reported)
+		}
+		components := map[string]interface{}{}
+		for field, raw := range state {
+			if strings.HasPrefix(field, "component:") {
+				var component interface{}
+				if json.Unmarshal([]byte(raw), &component) == nil {
+					components[strings.TrimPrefix(field, "component:")] = component
+				}
+			}
+		}
+		out = append(out, gin.H{"tenant_id": tenant, "device_id": d.DeviceID, "device": d, "capabilities": caps[d.DeviceID], "reported_state": reported, "components": components, "desired_state": nil, "connectivity": gin.H{"status": status, "last_seen_at": last}})
+	}
+	return out, nil
+}
 func (a *RegistryAPI) getTwin(c *gin.Context) {
 	tenant, _ := tenantFor(c)
 	v, err := a.twin(c, tenant, c.Param("device_id"))
@@ -6140,31 +7925,78 @@ func (a *RegistryAPI) getTwin(c *gin.Context) {
 }
 func (a *RegistryAPI) listTwins(c *gin.Context) {
 	tenant, _ := tenantFor(c)
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
-	devices, err := a.store.ListDevices(c, tenant, limit, c.Query("cursor"), c.Query("project_id"), c.Query("device_type"), c.Query("lifecycle_status"), c.Query("capability"))
+	limit, err := strictLimit(c, 50, 100)
 	if err != nil {
-		registryError(c, err)
 		return
 	}
+	cursor, err := requestedCursor(c, "twins", tenant)
+	if err != nil {
+		return
+	}
+	filter := c.Query("connectivity_status")
 	out := []gin.H{}
-	for _, d := range devices {
-		v, e := a.twin(c, tenant, d.DeviceID)
-		if e == nil {
-			if filter := c.Query("connectivity_status"); filter == "" || v["connectivity"].(gin.H)["status"] == filter {
+	hasMore := false
+	scanned := 0
+	const scanBudget = 1000
+	for scanned < scanBudget {
+		devices, e := a.store.ListDevices(c, tenant, 100, cursor, c.Query("project_id"), c.Query("device_type"), c.Query("lifecycle_status"), c.Query("capability"))
+		if e != nil {
+			registryError(c, e)
+			return
+		}
+		if len(devices) == 0 {
+			break
+		}
+		twins, e := a.hydrateTwins(c, tenant, devices)
+		if e != nil {
+			registryError(c, e)
+			return
+		}
+		for i, v := range twins {
+			if filter == "" || v["connectivity"].(gin.H)["status"] == filter {
+				if len(out) == limit {
+					hasMore = true
+					break
+				}
 				out = append(out, v)
 			}
+			cursor = devices[i].DeviceID
+			scanned++
+			if scanned >= scanBudget {
+				hasMore = true
+				break
+			}
+		}
+		if hasMore || len(devices) < 100 {
+			break
 		}
 	}
-	apiData(c, 200, out)
+	apiData(c, 200, collection(out, "twins", tenant, cursor, hasMore))
 }
 func (a *RegistryAPI) listAudit(c *gin.Context) {
 	tenant, _ := tenantFor(c)
-	v, err := a.store.ListAudit(c, tenant)
+	limit, err := strictLimit(c, 50, 100)
+	if err != nil {
+		return
+	}
+	cursor, err := requestedCursor(c, "audit", tenant)
+	if err != nil {
+		return
+	}
+	v, err := a.store.ListAuditPage(c, tenant, limit+1, cursor)
 	if err != nil {
 		registryError(c, err)
 		return
 	}
-	apiData(c, 200, v)
+	hasMore := len(v) > limit
+	if hasMore {
+		v = v[:limit]
+	}
+	last := ""
+	if len(v) > 0 {
+		last = auditCursor(v[len(v)-1])
+	}
+	apiData(c, 200, collection(v, "audit", tenant, last, hasMore))
 }
 func (a *RegistryAPI) dashboardTicket(c *gin.Context) {
 	p, _ := Principal(c)
@@ -6207,6 +8039,155 @@ func TestRequestIDPreservesCallerValue(t *testing.T) {
 	c.Request.Header.Set("X-Request-ID", "caller-request")
 	if got := RequestID(c); got != "caller-request" || RequestID(c) != got {
 		t.Fatalf("request ID = %q, want caller-request", got)
+	}
+}
+```
+
+---
+
+## internal\adapter\repository\capability_contract_integration_test.go
+
+```
+package repository
+
+import (
+	"context"
+	"os"
+	"testing"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/Akashpg-M/polaris/backend/internal/core/command"
+	taskcore "github.com/Akashpg-M/polaris/backend/internal/core/task"
+)
+
+func TestBuiltInCommandCapabilitiesExistAndThermalIsEligible(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	store, err := NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	var catalog []string
+	if err = store.DB.SelectContext(ctx, &catalog, `SELECT capability_id FROM capabilities`); err != nil {
+		t.Fatal(err)
+	}
+	available := map[string]bool{}
+	for _, capability := range catalog {
+		available[capability] = true
+	}
+	mappings := map[string]string{
+		"NAVIGATE": "navigate", "RETURN_HOME": "navigate", "RELOCATE": "receive_relocation_command", "STOP": "receive_relocation_command",
+		"CAPTURE_IMAGE": "capture_image", "RUN_MODEL": "run_model", "THERMAL_SCAN": "thermal_scan", "START_SCAN": "thermal_scan",
+	}
+	for taskType, expected := range mappings {
+		if actual := command.RequiredCapability(taskType); actual != expected {
+			t.Fatalf("%s capability=%q want %q", taskType, actual, expected)
+		}
+		if !available[expected] {
+			t.Fatalf("built-in capability %q is absent from catalog", expected)
+		}
+	}
+
+	tenant := "thermal-" + auth.NewID()
+	defer func() {
+		_, _ = store.DB.Exec(`DELETE FROM device_capabilities WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM devices WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}()
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO devices(tenant_id,device_id,device_type_id,display_name,lifecycle_status) VALUES($1,'thermal-device','static_camera','thermal','ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO device_capabilities(tenant_id,device_id,capability_id) VALUES($1,'thermal-device','thermal_scan')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	candidates, err := store.EligibleDevices(ctx, tenant, taskcore.Requirements{RequiredCapabilities: []string{command.RequiredCapability("THERMAL_SCAN")}})
+	if err != nil || len(candidates) != 1 || candidates[0].DeviceID != "thermal-device" {
+		t.Fatalf("thermal candidate=%+v err=%v", candidates, err)
+	}
+}
+```
+
+---
+
+## internal\adapter\repository\idempotency_integration_test.go
+
+```
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestIdempotencyClaimReplayConflictIsolationAndExpiry(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	store, err := NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	principal, tenant, operation, key := "b007-principal", "tenant-a", "create", "key"
+	defer store.DB.ExecContext(ctx, `DELETE FROM idempotency_records WHERE principal_id=$1`, principal)
+	claimed, _, err := store.BeginIdempotency(ctx, principal, tenant, operation, key, "hash-a", time.Hour)
+	if err != nil || !claimed {
+		t.Fatalf("initial claim=%v err=%v", claimed, err)
+	}
+	type outcome struct {
+		claimed bool
+		result  IdempotencyResult
+		err     error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		c, r, e := store.BeginIdempotency(ctx, principal, tenant, operation, key, "hash-a", time.Hour)
+		done <- outcome{c, r, e}
+	}()
+	time.Sleep(75 * time.Millisecond)
+	if err = store.CompleteIdempotency(ctx, principal, tenant, operation, key, 201, map[string]string{"id": "durable"}, false); err != nil {
+		t.Fatal(err)
+	}
+	replay := <-done
+	var replayBody map[string]string
+	decodeErr := json.Unmarshal(replay.result.ResponseBody, &replayBody)
+	if replay.err != nil || replay.claimed || replay.result.ResponseStatus != 201 || decodeErr != nil || replayBody["id"] != "durable" {
+		t.Fatalf("concurrent replay=%+v", replay)
+	}
+	if _, _, err = store.BeginIdempotency(ctx, principal, tenant, operation, key, "hash-b", time.Hour); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("different payload error=%v", err)
+	}
+	if isolated, _, e := store.BeginIdempotency(ctx, principal, "tenant-b", operation, key, "hash-b", time.Hour); e != nil || !isolated {
+		t.Fatalf("cross-tenant claim=%v err=%v", isolated, e)
+	}
+	if expired, _, e := store.BeginIdempotency(ctx, principal, tenant, operation, "expired", "hash", time.Millisecond); e != nil || !expired {
+		t.Fatalf("expired initial claim=%v err=%v", expired, e)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if renewed, _, e := store.BeginIdempotency(ctx, principal, tenant, operation, "expired", "hash", time.Hour); e != nil || !renewed {
+		t.Fatalf("expired renewal=%v err=%v", renewed, e)
+	}
+	if secret, _, e := store.BeginIdempotency(ctx, principal, tenant, operation, "secret", "hash", time.Hour); e != nil || !secret {
+		t.Fatal(e)
+	}
+	if err = store.CompleteIdempotency(ctx, principal, tenant, operation, "secret", 201, map[string]string{"id": "safe"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = store.BeginIdempotency(ctx, principal, tenant, operation, "secret", "hash", time.Hour); !errors.Is(err, ErrSecretReplay) {
+		t.Fatalf("secret replay error=%v", err)
 	}
 }
 ```
@@ -6341,6 +8322,513 @@ func (k *KafkaStreamAdapter) Close() error {
 
 ---
 
+## internal\adapter\repository\operator_authority_test.go
+
+```
+package repository
+
+import (
+	"database/sql"
+	"testing"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+)
+
+func TestOperatorTenantLifecycleAuthority(t *testing.T) {
+	statuses := []string{"ACTIVE", "SUSPENDED", "DEACTIVATED"}
+	roles := []auth.Role{auth.TenantAdmin, auth.Operator, auth.Viewer}
+	for _, role := range roles {
+		for _, status := range statuses {
+			got := operatorTenantActive(role, sql.NullString{String: "tenant-a", Valid: true}, sql.NullString{String: status, Valid: true})
+			if got != (status == "ACTIVE") {
+				t.Fatalf("role=%s status=%s active=%v", role, status, got)
+			}
+		}
+	}
+	for _, status := range statuses {
+		if !operatorTenantActive(auth.PlatformAdmin, sql.NullString{}, sql.NullString{String: status, Valid: true}) {
+			t.Fatalf("global platform admin rejected for tenant status %s", status)
+		}
+	}
+	if operatorTenantActive(auth.Operator, sql.NullString{}, sql.NullString{}) {
+		t.Fatal("tenant-scoped operator accepted without tenant")
+	}
+}
+```
+
+---
+
+## internal\adapter\repository\operator_keys_integration_test.go
+
+```
+package repository
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+)
+
+func TestOperatorKeyIssueRotateRevokeAndTicketInvalidation(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	store, err := NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	tenant := "b006-" + auth.NewID()
+	actor := auth.NewID()
+	defer func() {
+		store.DB.ExecContext(ctx, `DELETE FROM operator_connection_tickets WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM outbox_events WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM audit_events WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM operator_api_keys WHERE tenant_id=$1 OR api_key_id=$2`, tenant, actor)
+		store.DB.ExecContext(ctx, `DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}()
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	_, actorPrefix, actorHash, _ := auth.GenerateToken("op")
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO operator_api_keys(api_key_id,name,token_prefix,token_hash,role,status) VALUES($1,'platform',$2,$3,'PLATFORM_ADMIN','ACTIVE')`, actor, actorPrefix, actorHash); err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(time.Hour).UTC()
+	metadata, raw, err := store.IssueOperatorKey(ctx, &tenant, "viewer", auth.Viewer, &expires, actor, "request")
+	if err != nil || raw == "" || metadata.TokenPrefix == "" {
+		t.Fatalf("issue metadata=%+v err=%v", metadata, err)
+	}
+	var storedHash []byte
+	if err = store.DB.GetContext(ctx, &storedHash, `SELECT token_hash FROM operator_api_keys WHERE api_key_id=$1`, metadata.APIKeyID); err != nil {
+		t.Fatal(err)
+	}
+	if string(storedHash) == raw || !auth.Verify(raw, storedHash) {
+		t.Fatal("operator secret was not stored only as a verifiable hash")
+	}
+	if _, err = store.ResolveOperator(ctx, raw); err != nil {
+		t.Fatalf("issued key did not authenticate: %v", err)
+	}
+	principal := auth.OperatorPrincipal{APIKeyID: metadata.APIKeyID, TenantID: tenant, Role: auth.Viewer}
+	ticket, err := store.CreateOperatorTicket(ctx, principal, tenant, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, replacementRaw, err := store.RotateOperatorKey(ctx, metadata.APIKeyID, actor, "request")
+	if err != nil || replacement.APIKeyID == metadata.APIKeyID || replacementRaw == raw {
+		t.Fatalf("rotate replacement=%+v err=%v", replacement, err)
+	}
+	if _, err = store.ResolveOperator(ctx, raw); !errors.Is(err, auth.ErrInvalidCredential) {
+		t.Fatalf("old key authenticated: %v", err)
+	}
+	if _, err = store.ConsumeOperatorTicket(ctx, ticket); !errors.Is(err, auth.ErrInvalidCredential) {
+		t.Fatalf("old key ticket survived rotation: %v", err)
+	}
+	if _, err = store.ResolveOperator(ctx, replacementRaw); err != nil {
+		t.Fatalf("replacement key did not authenticate: %v", err)
+	}
+	if err = store.RevokeOperatorKey(ctx, replacement.APIKeyID, actor, "request"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ResolveOperator(ctx, replacementRaw); !errors.Is(err, auth.ErrInvalidCredential) {
+		t.Fatalf("revoked key authenticated: %v", err)
+	}
+	keys, err := store.ListOperatorKeys(ctx, &tenant)
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("metadata list=%d err=%v", len(keys), err)
+	}
+}
+```
+
+---
+
+## internal\adapter\repository\outbox_recovery_integration_test.go
+
+```
+package repository
+
+import (
+	"context"
+	"os"
+	"sync"
+	"testing"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+)
+
+func TestFailedOutboxIsVisibleAndRetryIsAtomicAndAudited(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" { t.Skip("TEST_POSTGRES_URL is not configured") }
+	store, err := NewRegistryStore(dsn); if err != nil { t.Fatal(err) }
+	defer store.Close()
+	ctx := context.Background(); tenant, id, eventID := "outbox-"+auth.NewID(), auth.NewID(), auth.NewID()
+	defer func() {
+		_, _ = store.DB.Exec(`DELETE FROM outbox_events WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM audit_events WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}()
+	if _, err = store.DB.Exec(`INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant); err != nil { t.Fatal(err) }
+	if _, err = store.DB.Exec(`INSERT INTO outbox_events(outbox_id,aggregate_type,aggregate_id,tenant_id,event_id,event_type,schema_version,payload,status,attempt_count,last_error,last_failed_at) VALUES($1,'device','d',$2,$3,'device.updated.v1',1,'{}','FAILED',10,'broker unavailable',NOW())`, id, tenant, eventID); err != nil { t.Fatal(err) }
+	status, err := store.OutboxStatus(ctx, tenant); if err != nil || status.FailedCount != 1 || status.LastFailedAt == nil { t.Fatalf("status=%+v err=%v", status, err) }
+
+	results := make(chan error, 2); var wg sync.WaitGroup
+	for range 2 { wg.Add(1); go func(){ defer wg.Done(); results <- store.RetryFailedOutbox(ctx, tenant, id, "admin", "request") }() }
+	wg.Wait(); close(results)
+	successes := 0; for retryErr := range results { if retryErr == nil { successes++ } }
+	if successes != 1 { t.Fatalf("concurrent retries succeeded %d times", successes) }
+	var rowStatus string; var attempts int
+	if err = store.DB.QueryRow(`SELECT status,attempt_count FROM outbox_events WHERE outbox_id=$1`, id).Scan(&rowStatus,&attempts); err != nil || rowStatus != "PENDING" || attempts != 0 { t.Fatalf("row status=%s attempts=%d err=%v", rowStatus, attempts, err) }
+	var audits int; _ = store.DB.Get(&audits, `SELECT COUNT(*) FROM audit_events WHERE tenant_id=$1 AND action='OUTBOX_RETRY_REQUESTED' AND resource_id=$2`, tenant,id)
+	if audits != 1 { t.Fatalf("audit count=%d", audits) }
+}
+```
+
+---
+
+## internal\adapter\repository\pending_task_fairness_integration_test.go
+
+```
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	taskcore "github.com/Akashpg-M/polaris/backend/internal/core/task"
+)
+
+func TestPendingTaskDeferralPreventsBoundedPageStarvation(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	store, err := NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	tenant, actor := "fair-"+auth.NewID(), auth.NewID()
+	defer func() {
+		_, _ = store.DB.Exec(`DELETE FROM outbox_events WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM audit_events WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM tasks WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM operator_api_keys WHERE api_key_id=$1`, actor)
+		_, _ = store.DB.Exec(`DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}()
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO operator_api_keys(api_key_id,name,token_prefix,token_hash,role,status) VALUES($1,'fairness',$2,$3,'PLATFORM_ADMIN','ACTIVE')`, actor, "fair"+actor[:8], auth.Hash("unused")); err != nil {
+		t.Fatal(err)
+	}
+	criticalIDs := make([]string, 0, 50)
+	for index := 0; index < 50; index++ {
+		id := auth.NewID()
+		criticalIDs = append(criticalIDs, id)
+		if err = store.CreateTask(ctx, taskcore.Task{TaskID: id, TenantID: tenant, TaskType: "CAPTURE_IMAGE", Priority: "CRITICAL", Requirements: json.RawMessage(`{}`), Target: json.RawMessage(`{}`), CorrelationID: auth.NewID(), CreatedBy: actor, ExpiresAt: time.Now().Add(time.Hour)}, actor, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eligibleLaterID := auth.NewID()
+	if err = store.CreateTask(ctx, taskcore.Task{TaskID: eligibleLaterID, TenantID: tenant, TaskType: "CAPTURE_IMAGE", Priority: "NORMAL", Requirements: json.RawMessage(`{}`), Target: json.RawMessage(`{}`), CorrelationID: auth.NewID(), CreatedBy: actor, ExpiresAt: time.Now().Add(time.Hour)}, actor, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := store.PendingTasks(ctx, 50)
+	if err != nil || len(first) != 50 {
+		t.Fatalf("first page len=%d err=%v", len(first), err)
+	}
+	for _, pending := range first {
+		if pending.Priority != "CRITICAL" {
+			t.Fatalf("priority ordering lost: %+v", pending)
+		}
+		if err = store.DeferPendingTask(ctx, tenant, pending.TaskID, "NO_ELIGIBLE_DEVICE"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	second, err := store.PendingTasks(ctx, 50)
+	if err != nil || len(second) == 0 || second[0].TaskID != eligibleLaterID {
+		t.Fatalf("later eligible task remained starved: first=%+v err=%v", second, err)
+	}
+	deferred, err := store.GetTask(ctx, tenant, criticalIDs[0])
+	if err != nil || deferred.SchedulingAttempts != 1 || deferred.SchedulingReason == nil || deferred.NextEvaluationAt.Before(time.Now()) {
+		t.Fatalf("deferral diagnostics not persisted: %+v err=%v", deferred, err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `UPDATE tasks SET next_evaluation_at=NOW()-INTERVAL '1 second' WHERE tenant_id=$1 AND task_id=$2`, tenant, criticalIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	dueAgain, err := store.PendingTasks(ctx, 1)
+	if err != nil || len(dueAgain) != 1 || dueAgain[0].TaskID != criticalIDs[0] {
+		t.Fatalf("deferred task was not reconsidered: %+v err=%v", dueAgain, err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `UPDATE tasks SET expires_at=NOW()-INTERVAL '1 second',next_evaluation_at=NOW()-INTERVAL '1 second' WHERE tenant_id=$1 AND task_id=$2`, tenant, criticalIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	dueAgain, err = store.PendingTasks(ctx, 1)
+	if err != nil || (len(dueAgain) == 1 && dueAgain[0].TaskID == criticalIDs[0]) {
+		t.Fatalf("expired task remained schedulable: %+v err=%v", dueAgain, err)
+	}
+}
+```
+
+---
+
+## internal\adapter\repository\postgres_idempotency.go
+
+```
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+type IdempotencyResult struct {
+	ResponseStatus int
+	ResponseBody   json.RawMessage
+}
+
+func (s *RegistryStore) BeginIdempotency(ctx context.Context, principal, tenant, operation, key, fingerprint string, ttl time.Duration) (bool, IdempotencyResult, error) {
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tx, err := s.DB.BeginTxx(ctx, nil)
+		if err != nil {
+			return false, IdempotencyResult{}, err
+		}
+		_, _ = tx.ExecContext(ctx, `DELETE FROM idempotency_records WHERE principal_id=$1 AND tenant_scope=$2 AND operation=$3 AND idempotency_key=$4 AND expires_at<=NOW()`, principal, tenant, operation, key)
+		result, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records(principal_id,tenant_scope,operation,idempotency_key,request_fingerprint,status,expires_at) VALUES($1,$2,$3,$4,$5,'IN_PROGRESS',NOW()+$6::interval) ON CONFLICT DO NOTHING`, principal, tenant, operation, key, fingerprint, ttl.String())
+		if err != nil {
+			tx.Rollback()
+			return false, IdempotencyResult{}, err
+		}
+		if n, _ := result.RowsAffected(); n == 1 {
+			if err = tx.Commit(); err != nil {
+				return false, IdempotencyResult{}, err
+			}
+			return true, IdempotencyResult{}, nil
+		}
+		var storedFingerprint, status string
+		var responseStatus sql.NullInt64
+		var responseBody []byte
+		var secret bool
+		err = tx.QueryRowxContext(ctx, `SELECT request_fingerprint,status,response_status,response_body,secret_response FROM idempotency_records WHERE principal_id=$1 AND tenant_scope=$2 AND operation=$3 AND idempotency_key=$4`, principal, tenant, operation, key).Scan(&storedFingerprint, &status, &responseStatus, &responseBody, &secret)
+		tx.Rollback()
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return false, IdempotencyResult{}, err
+		}
+		if storedFingerprint != fingerprint {
+			return false, IdempotencyResult{}, ErrIdempotencyConflict
+		}
+		if status == "COMPLETED" {
+			if secret {
+				return false, IdempotencyResult{}, ErrSecretReplay
+			}
+			return false, IdempotencyResult{ResponseStatus: int(responseStatus.Int64), ResponseBody: responseBody}, nil
+		}
+		if time.Now().After(deadline) {
+			return false, IdempotencyResult{}, ErrIdempotencyInProgress
+		}
+		select {
+		case <-ctx.Done():
+			return false, IdempotencyResult{}, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+func (s *RegistryStore) CompleteIdempotency(ctx context.Context, principal, tenant, operation, key string, status int, body any, secret bool) error {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	result, err := s.DB.ExecContext(ctx, `UPDATE idempotency_records SET status='COMPLETED',response_status=$5,response_body=$6,secret_response=$7 WHERE principal_id=$1 AND tenant_scope=$2 AND operation=$3 AND idempotency_key=$4 AND status='IN_PROGRESS'`, principal, tenant, operation, key, status, payload, secret)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *RegistryStore) AbortIdempotency(ctx context.Context, principal, tenant, operation, key string) {
+	_, _ = s.DB.ExecContext(ctx, `DELETE FROM idempotency_records WHERE principal_id=$1 AND tenant_scope=$2 AND operation=$3 AND idempotency_key=$4 AND status='IN_PROGRESS'`, principal, tenant, operation, key)
+}
+```
+
+---
+
+## internal\adapter\repository\postgres_operator_keys.go
+
+```
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/Akashpg-M/polaris/backend/internal/core/registry"
+)
+
+func (s *RegistryStore) IssueOperatorKey(ctx context.Context, tenant *string, name string, role auth.Role, expires *time.Time, actor, requestID string) (registry.OperatorKeyMetadata, string, error) {
+	raw, prefix, hash, err := auth.GenerateToken("op")
+	if err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	id := auth.NewID()
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	defer tx.Rollback()
+	if tenant != nil {
+		var active bool
+		if err = tx.GetContext(ctx, &active, `SELECT status='ACTIVE' FROM tenants WHERE tenant_id=$1`, *tenant); errors.Is(err, sql.ErrNoRows) {
+			return registry.OperatorKeyMetadata{}, "", ErrNotFound
+		}
+		if err != nil {
+			return registry.OperatorKeyMetadata{}, "", err
+		}
+		if !active {
+			return registry.OperatorKeyMetadata{}, "", ErrForbidden
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO operator_api_keys(api_key_id,tenant_id,name,token_prefix,token_hash,role,status,expires_at) VALUES($1,$2,$3,$4,$5,$6,'ACTIVE',$7)`, id, tenant, name, prefix, hash, role, expires)
+	if err != nil {
+		return registry.OperatorKeyMetadata{}, "", mapPQ(err)
+	}
+	scope := ""
+	if tenant != nil {
+		scope = *tenant
+	}
+	if err = insertAuditOutbox(ctx, tx, scope, actor, "OPERATOR_KEY_ISSUED", "operator_api_key", id, requestID, "operator.key.issued.v1", map[string]any{"api_key_id": id, "tenant_id": tenant, "name": name, "role": role, "expires_at": expires}); err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	return registry.OperatorKeyMetadata{APIKeyID: id, TenantID: tenant, Name: name, TokenPrefix: prefix, Role: string(role), Status: "ACTIVE", IssuedAt: time.Now().UTC(), ExpiresAt: expires}, raw, nil
+}
+
+func (s *RegistryStore) ListOperatorKeys(ctx context.Context, tenant *string) ([]registry.OperatorKeyMetadata, error) {
+	result := []registry.OperatorKeyMetadata{}
+	if tenant == nil {
+		return result, s.DB.SelectContext(ctx, &result, `SELECT api_key_id,tenant_id,name,token_prefix,role,status,issued_at,expires_at,last_used_at,revoked_at FROM operator_api_keys ORDER BY issued_at DESC,api_key_id LIMIT 100`)
+	}
+	return result, s.DB.SelectContext(ctx, &result, `SELECT api_key_id,tenant_id,name,token_prefix,role,status,issued_at,expires_at,last_used_at,revoked_at FROM operator_api_keys WHERE tenant_id=$1 ORDER BY issued_at DESC,api_key_id LIMIT 100`, *tenant)
+}
+func (s *RegistryStore) ListOperatorKeysPage(ctx context.Context, tenant *string, limit int, cursor string) ([]registry.OperatorKeyMetadata, error) {
+	result := []registry.OperatorKeyMetadata{}
+	if tenant == nil {
+		return result, s.DB.SelectContext(ctx, &result, `SELECT api_key_id,tenant_id,name,token_prefix,role,status,issued_at,expires_at,last_used_at,revoked_at FROM operator_api_keys WHERE api_key_id>$1 ORDER BY api_key_id LIMIT $2`, cursor, limit)
+	}
+	return result, s.DB.SelectContext(ctx, &result, `SELECT api_key_id,tenant_id,name,token_prefix,role,status,issued_at,expires_at,last_used_at,revoked_at FROM operator_api_keys WHERE tenant_id=$1 AND api_key_id>$2 ORDER BY api_key_id LIMIT $3`, *tenant, cursor, limit)
+}
+
+func (s *RegistryStore) GetOperatorKey(ctx context.Context, id string) (registry.OperatorKeyMetadata, error) {
+	var result registry.OperatorKeyMetadata
+	err := s.DB.GetContext(ctx, &result, `SELECT api_key_id,tenant_id,name,token_prefix,role,status,issued_at,expires_at,last_used_at,revoked_at FROM operator_api_keys WHERE api_key_id=$1`, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return result, err
+}
+
+func (s *RegistryStore) RevokeOperatorKey(ctx context.Context, id, actor, requestID string) error {
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var target registry.OperatorKeyMetadata
+	if err = tx.GetContext(ctx, &target, `SELECT api_key_id,tenant_id,name,token_prefix,role,status,issued_at,expires_at,last_used_at,revoked_at FROM operator_api_keys WHERE api_key_id=$1 FOR UPDATE`, id); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if target.Status != "ACTIVE" {
+		return ErrInvalidTransition
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE operator_api_keys SET status='REVOKED',revoked_at=NOW() WHERE api_key_id=$1`, id); err != nil {
+		return err
+	}
+	scope := ""
+	if target.TenantID != nil {
+		scope = *target.TenantID
+	}
+	if err = insertAuditOutbox(ctx, tx, scope, actor, "OPERATOR_KEY_REVOKED", "operator_api_key", id, requestID, "operator.key.revoked.v1", map[string]any{"api_key_id": id, "tenant_id": target.TenantID, "role": target.Role}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *RegistryStore) RotateOperatorKey(ctx context.Context, id, actor, requestID string) (registry.OperatorKeyMetadata, string, error) {
+	raw, prefix, hash, err := auth.GenerateToken("op")
+	if err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	defer tx.Rollback()
+	var old registry.OperatorKeyMetadata
+	if err = tx.GetContext(ctx, &old, `SELECT api_key_id,tenant_id,name,token_prefix,role,status,issued_at,expires_at,last_used_at,revoked_at FROM operator_api_keys WHERE api_key_id=$1 FOR UPDATE`, id); errors.Is(err, sql.ErrNoRows) {
+		return registry.OperatorKeyMetadata{}, "", ErrNotFound
+	}
+	if err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	if old.Status != "ACTIVE" {
+		return registry.OperatorKeyMetadata{}, "", ErrInvalidTransition
+	}
+	newID := auth.NewID()
+	if _, err = tx.ExecContext(ctx, `UPDATE operator_api_keys SET status='REVOKED',revoked_at=NOW() WHERE api_key_id=$1`, id); err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO operator_api_keys(api_key_id,tenant_id,name,token_prefix,token_hash,role,status,expires_at) VALUES($1,$2,$3,$4,$5,$6,'ACTIVE',$7)`, newID, old.TenantID, old.Name, prefix, hash, old.Role, old.ExpiresAt); err != nil {
+		return registry.OperatorKeyMetadata{}, "", mapPQ(err)
+	}
+	scope := ""
+	if old.TenantID != nil {
+		scope = *old.TenantID
+	}
+	if err = insertAuditOutbox(ctx, tx, scope, actor, "OPERATOR_KEY_ROTATED", "operator_api_key", newID, requestID, "operator.key.rotated.v1", map[string]any{"old_api_key_id": id, "api_key_id": newID, "tenant_id": old.TenantID, "role": old.Role}); err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return registry.OperatorKeyMetadata{}, "", err
+	}
+	return registry.OperatorKeyMetadata{APIKeyID: newID, TenantID: old.TenantID, Name: old.Name, TokenPrefix: prefix, Role: old.Role, Status: "ACTIVE", IssuedAt: time.Now().UTC(), ExpiresAt: old.ExpiresAt}, raw, nil
+}
+```
+
+---
+
 ## internal\adapter\repository\postgres_orchestration.go
 
 ```
@@ -6353,6 +8841,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
@@ -6373,6 +8862,15 @@ func (s *RegistryStore) CreateTask(ctx context.Context, v taskcore.Task, actor, 
 		return err
 	}
 	defer tx.Rollback()
+	if v.ProjectID != nil {
+		var exists bool
+		if err = tx.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM projects WHERE tenant_id=$1 AND project_id=$2)`, v.TenantID, *v.ProjectID); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO tasks(task_id,tenant_id,project_id,task_type,status,priority,requirements,target,correlation_id,created_by,expires_at) VALUES($1,$2,$3,$4,'PENDING',$5,$6,$7,$8,$9,$10)`, v.TaskID, v.TenantID, v.ProjectID, v.TaskType, v.Priority, v.Requirements, v.Target, v.CorrelationID, v.CreatedBy, v.ExpiresAt)
 	if err != nil {
 		return mapPQ(err)
@@ -6393,7 +8891,7 @@ func (s *RegistryStore) GetTask(ctx context.Context, tenant, id string) (taskcor
 }
 
 func (s *RegistryStore) ListTasks(ctx context.Context, tenant string, limit int, cursor, status, deviceID string) ([]taskcore.Task, error) {
-	if limit < 1 || limit > 100 {
+	if limit < 1 || limit > 101 {
 		limit = 50
 	}
 	args := []interface{}{tenant, limit}
@@ -6421,8 +8919,16 @@ func (s *RegistryStore) PendingTasks(ctx context.Context, limit int) ([]taskcore
 		limit = 50
 	}
 	result := []taskcore.Task{}
-	err := s.DB.SelectContext(ctx, &result, `SELECT * FROM tasks WHERE status='PENDING' AND expires_at>NOW() ORDER BY CASE priority WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 WHEN 'NORMAL' THEN 3 ELSE 4 END,created_at LIMIT $1`, limit)
+	err := s.DB.SelectContext(ctx, &result, `SELECT * FROM tasks WHERE status='PENDING' AND expires_at>NOW() AND next_evaluation_at<=NOW() ORDER BY CASE priority WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 WHEN 'NORMAL' THEN 3 ELSE 4 END,next_evaluation_at,created_at,task_id LIMIT $1`, limit)
 	return result, err
+}
+
+func (s *RegistryStore) DeferPendingTask(ctx context.Context, tenant, taskID, reason string) error {
+	_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET
+last_scheduling_attempt_at=NOW(), scheduling_attempts=scheduling_attempts+1, scheduling_reason=$3,
+next_evaluation_at=LEAST(expires_at,NOW()+make_interval(secs=>(5*POWER(2,LEAST(scheduling_attempts,6)))::int)), updated_at=NOW()
+WHERE tenant_id=$1 AND task_id=$2 AND status='PENDING'`, tenant, taskID, reason)
+	return err
 }
 
 func (s *RegistryStore) EligibleDevices(ctx context.Context, tenant string, requirements taskcore.Requirements) ([]DeviceCandidate, error) {
@@ -6516,7 +9022,7 @@ func (s *RegistryStore) GetCommand(ctx context.Context, tenant, id string) (comm
 }
 
 func (s *RegistryStore) ListCommands(ctx context.Context, tenant string, limit int, cursor, status, taskID, deviceID string) ([]command.Record, error) {
-	if limit < 1 || limit > 100 {
+	if limit < 1 || limit > 101 {
 		limit = 50
 	}
 	args := []interface{}{tenant, limit}
@@ -6745,7 +9251,7 @@ func (s *RegistryStore) RetryTask(ctx context.Context, tenant, taskID, actor, re
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET status='PENDING',assigned_device_id=NULL,assigned_at=NULL,started_at=NULL,completed_at=NULL,failed_at=NULL,failure_reason=NULL,expires_at=$3,updated_at=NOW(),version=version+1 WHERE tenant_id=$1 AND task_id=$2 AND status IN('FAILED','EXPIRED')`, tenant, taskID, expiresAt)
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET status='PENDING',assigned_device_id=NULL,assigned_at=NULL,started_at=NULL,completed_at=NULL,failed_at=NULL,failure_reason=NULL,expires_at=$3,next_evaluation_at=NOW(),last_scheduling_attempt_at=NULL,scheduling_attempts=0,scheduling_reason=NULL,updated_at=NOW(),version=version+1 WHERE tenant_id=$1 AND task_id=$2 AND status IN('FAILED','EXPIRED')`, tenant, taskID, expiresAt)
 	if err != nil {
 		return err
 	}
@@ -6812,7 +9318,7 @@ func (s *RegistryStore) ReconcileCommands(ctx context.Context, ackTimeout time.D
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryxContext(ctx, `SELECT * FROM commands WHERE status='DELIVERED' AND sent_at < NOW()-$1::interval FOR UPDATE SKIP LOCKED`, ackTimeout.String())
+	rows, err := tx.QueryxContext(ctx, `SELECT * FROM commands WHERE status='DELIVERED' AND sent_at < NOW()-$1::interval ORDER BY sent_at,command_id LIMIT 100 FOR UPDATE SKIP LOCKED`, ackTimeout.String())
 	if err != nil {
 		return err
 	}
@@ -6835,14 +9341,28 @@ func (s *RegistryStore) ReconcileCommands(ctx context.Context, ackTimeout time.D
 				next, taskNext, reason = string(command.Expired), string(taskcore.Expired), "command expired"
 			}
 			_, err = tx.ExecContext(ctx, `UPDATE commands SET status=$2,completed_at=NOW(),last_error=$3,version=version+1 WHERE command_id=$1 AND status='DELIVERED'`, v.CommandID, next, reason)
+			var taskChanged bool
 			if err == nil {
-				_, err = tx.ExecContext(ctx, `UPDATE tasks SET status=$2,failed_at=NOW(),failure_reason=$3,updated_at=NOW(),version=version+1 WHERE task_id=$1 AND status IN('ASSIGNED','IN_PROGRESS')`, v.TaskID, taskNext, reason)
+				var taskResult sql.Result
+				taskResult, err = tx.ExecContext(ctx, `UPDATE tasks SET status=$2,failed_at=NOW(),failure_reason=$3,updated_at=NOW(),version=version+1 WHERE task_id=$1 AND status IN('ASSIGNED','IN_PROGRESS')`, v.TaskID, taskNext, reason)
+				if taskResult != nil {
+					n, _ := taskResult.RowsAffected()
+					taskChanged = n == 1
+				}
 			}
 			if err == nil {
 				_, err = tx.ExecContext(ctx, `UPDATE device_assignments SET status='RELEASED',updated_at=NOW() WHERE task_id=$1 AND status='ACTIVE'`, v.TaskID)
 			}
 			if err != nil {
 				return err
+			}
+			if err = insertAuditOutbox(ctx, tx, v.TenantID, "reconciler", "COMMAND_"+next, "command", v.CommandID, "", "command."+strings.ToLower(next)+".v1", map[string]string{"command_id": v.CommandID, "reason": reason}); err != nil {
+				return err
+			}
+			if taskChanged {
+				if err = insertAuditOutbox(ctx, tx, v.TenantID, "reconciler", "TASK_"+taskNext, "task", v.TaskID, "", "task."+strings.ToLower(taskNext)+".v1", map[string]string{"task_id": v.TaskID, "reason": reason}); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -6856,17 +9376,119 @@ func (s *RegistryStore) ReconcileCommands(ctx context.Context, ackTimeout time.D
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `WITH expired AS (UPDATE commands SET status='EXPIRED',completed_at=NOW(),last_error='command expired',version=version+1 WHERE status='PENDING' AND expires_at<=NOW() RETURNING task_id) UPDATE tasks SET status='EXPIRED',failed_at=NOW(),failure_reason='command expired',updated_at=NOW(),version=version+1 WHERE task_id IN(SELECT task_id FROM expired) AND status IN('ASSIGNED','IN_PROGRESS')`)
+	expiredRows, err := tx.QueryxContext(ctx, `SELECT * FROM commands WHERE status='PENDING' AND expires_at<=NOW() ORDER BY expires_at,command_id LIMIT 100 FOR UPDATE SKIP LOCKED`)
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE device_assignments a SET status='EXPIRED',updated_at=NOW() FROM tasks t WHERE a.task_id=t.task_id AND a.status='ACTIVE' AND t.status IN('EXPIRED','FAILED','CANCELLED','COMPLETED')`)
+	expired := []command.Record{}
+	for expiredRows.Next() {
+		var v command.Record
+		if err = expiredRows.StructScan(&v); err != nil {
+			expiredRows.Close()
+			return err
+		}
+		expired = append(expired, v)
+	}
+	expiredRows.Close()
+	for _, v := range expired {
+		if _, err = tx.ExecContext(ctx, `UPDATE commands SET status='EXPIRED',completed_at=NOW(),last_error='command expired',version=version+1 WHERE command_id=$1 AND status='PENDING'`, v.CommandID); err != nil {
+			return err
+		}
+		taskResult, taskErr := tx.ExecContext(ctx, `UPDATE tasks SET status='EXPIRED',failed_at=NOW(),failure_reason='command expired',updated_at=NOW(),version=version+1 WHERE task_id=$1 AND status IN('ASSIGNED','IN_PROGRESS')`, v.TaskID)
+		if taskErr != nil {
+			return taskErr
+		}
+		taskRows, _ := taskResult.RowsAffected()
+		if _, err = tx.ExecContext(ctx, `UPDATE device_assignments SET status='EXPIRED',updated_at=NOW() WHERE task_id=$1 AND status='ACTIVE'`, v.TaskID); err != nil {
+			return err
+		}
+		if err = insertAuditOutbox(ctx, tx, v.TenantID, "reconciler", "COMMAND_EXPIRED", "command", v.CommandID, "", "command.expired.v1", map[string]string{"command_id": v.CommandID, "reason": "command expired"}); err != nil {
+			return err
+		}
+		if taskRows == 1 {
+			if err = insertAuditOutbox(ctx, tx, v.TenantID, "reconciler", "TASK_EXPIRED", "task", v.TaskID, "", "task.expired.v1", map[string]string{"task_id": v.TaskID, "reason": "command expired"}); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// RenotifyDueCommands reconstructs transport notification from PostgreSQL.
+// The deterministic event identity makes repeated scans and concurrent workers
+// duplicate-safe while leaving the existing command row authoritative.
+func (s *RegistryStore) RenotifyDueCommands(ctx context.Context, limit int) error {
+	if limit < 1 || limit > 500 {
+		limit = 100
+	}
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryxContext(ctx, `SELECT * FROM commands WHERE status='PENDING' AND available_at<=NOW() AND expires_at>NOW() ORDER BY available_at,command_id LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
+	if err != nil {
+		return err
+	}
+	values := []command.Record{}
+	for rows.Next() {
+		var v command.Record
+		if err = rows.StructScan(&v); err != nil {
+			rows.Close()
+			return err
+		}
+		values = append(values, v)
+	}
+	rows.Close()
+	for _, v := range values {
+		payload, e := json.Marshal(v.Envelope())
+		if e != nil {
+			return e
+		}
+		eventID := fmt.Sprintf("%s:notify:%d", v.CommandID, v.Version)
+		_, e = tx.ExecContext(ctx, `INSERT INTO outbox_events(outbox_id,aggregate_type,aggregate_id,tenant_id,event_id,event_type,schema_version,payload,status) VALUES($1,'command',$2,$3,$4,'command.retry.requested.v1',1,$5,'PENDING') ON CONFLICT(event_id) DO NOTHING`, auth.NewID(), v.CommandID, v.TenantID, eventID, payload)
+		if e != nil {
+			return e
+		}
+	}
 	return tx.Commit()
 }
 
 func (s *RegistryStore) FailExpiredPendingTasks(ctx context.Context) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET status='EXPIRED',failed_at=NOW(),failure_reason='task expired before assignment',updated_at=NOW(),version=version+1 WHERE status IN('PENDING','ASSIGNING') AND expires_at<=NOW()`)
-	return err
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryxContext(ctx, `SELECT tenant_id,task_id FROM tasks WHERE status IN('PENDING','ASSIGNING') AND expires_at<=NOW() ORDER BY expires_at,task_id LIMIT 100 FOR UPDATE SKIP LOCKED`)
+	if err != nil {
+		return err
+	}
+	type dueTask struct{ tenant, id string }
+	due := []dueTask{}
+	for rows.Next() {
+		var v dueTask
+		if err = rows.Scan(&v.tenant, &v.id); err != nil {
+			rows.Close()
+			return err
+		}
+		due = append(due, v)
+	}
+	rows.Close()
+	for _, v := range due {
+		result, e := tx.ExecContext(ctx, `UPDATE tasks SET status='EXPIRED',failed_at=NOW(),failure_reason='task expired before assignment',updated_at=NOW(),version=version+1 WHERE task_id=$1 AND status IN('PENDING','ASSIGNING')`, v.id)
+		if e != nil {
+			return e
+		}
+		n, _ := result.RowsAffected()
+		if n == 0 {
+			continue
+		}
+		if err = insertAuditOutbox(ctx, tx, v.tenant, "reconciler", "TASK_EXPIRED", "task", v.id, "", "task.expired.v1", map[string]string{"task_id": v.id, "reason": "task expired before assignment"}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 ```
 
@@ -6893,10 +9515,14 @@ import (
 )
 
 var (
-	ErrNotFound          = errors.New("registry resource not found")
-	ErrConflict          = errors.New("registry resource already exists")
-	ErrForbidden         = errors.New("registry operation forbidden")
-	ErrInvalidTransition = errors.New("invalid lifecycle transition")
+	ErrNotFound              = errors.New("registry resource not found")
+	ErrConflict              = errors.New("registry resource already exists")
+	ErrForbidden             = errors.New("registry operation forbidden")
+	ErrInvalidTransition     = errors.New("invalid lifecycle transition")
+	ErrIdempotencyConflict   = errors.New("idempotency key was used with a different request")
+	ErrIdempotencyInProgress = errors.New("idempotent request is still in progress")
+	ErrSecretReplay          = errors.New("one-time secret cannot be replayed")
+	ErrInvalidCursor         = errors.New("invalid repository cursor")
 )
 
 type RegistryStore struct{ DB *sqlx.DB }
@@ -6946,7 +9572,11 @@ func insertAuditOutbox(ctx context.Context, tx *sqlx.Tx, tenant, actorID, action
 		return err
 	}
 	eventID := auth.NewID()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO audit_events(audit_id,tenant_id,actor_type,actor_id,action,resource_type,resource_id,request_id,outcome) VALUES($1,NULLIF($2,''),'OPERATOR',$3,$4,$5,$6,$7,'SUCCESS')`, auth.NewID(), tenant, actorID, action, resourceType, resourceID, requestID); err != nil {
+	actorType := "OPERATOR"
+	if actorID == "reconciler" {
+		actorType = "SYSTEM"
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO audit_events(audit_id,tenant_id,actor_type,actor_id,action,resource_type,resource_id,request_id,outcome) VALUES($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,'SUCCESS')`, auth.NewID(), tenant, actorType, actorID, action, resourceType, resourceID, requestID); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO outbox_events(outbox_id,aggregate_type,aggregate_id,tenant_id,event_id,event_type,schema_version,payload,status) VALUES($1,$2,$3,$4,$5,$6,1,$7,'PENDING')`, auth.NewID(), resourceType, resourceID, tenant, eventID, eventType, b)
@@ -6971,19 +9601,27 @@ func (s *RegistryStore) ResolveOperator(ctx context.Context, raw string) (auth.O
 		return auth.OperatorPrincipal{}, auth.ErrInvalidCredential
 	}
 	var row struct {
-		ID      string         `db:"api_key_id"`
-		Tenant  sql.NullString `db:"tenant_id"`
-		Role    string         `db:"role"`
-		Hash    []byte         `db:"token_hash"`
-		Status  string         `db:"status"`
-		Expires sql.NullTime   `db:"expires_at"`
+		ID           string         `db:"api_key_id"`
+		Tenant       sql.NullString `db:"tenant_id"`
+		Role         string         `db:"role"`
+		Hash         []byte         `db:"token_hash"`
+		Status       string         `db:"status"`
+		Expires      sql.NullTime   `db:"expires_at"`
+		TenantStatus sql.NullString `db:"tenant_status"`
 	}
-	err = s.DB.GetContext(ctx, &row, `SELECT api_key_id,tenant_id,role,token_hash,status,expires_at FROM operator_api_keys WHERE token_prefix=$1`, prefix)
-	if err != nil || row.Status != "ACTIVE" || (row.Expires.Valid && time.Now().After(row.Expires.Time)) || !auth.Verify(raw, row.Hash) {
+	err = s.DB.GetContext(ctx, &row, `SELECT k.api_key_id,k.tenant_id,k.role,k.token_hash,k.status,k.expires_at,t.status AS tenant_status FROM operator_api_keys k LEFT JOIN tenants t ON t.tenant_id=k.tenant_id WHERE k.token_prefix=$1`, prefix)
+	if err != nil || row.Status != "ACTIVE" || (row.Expires.Valid && time.Now().After(row.Expires.Time)) || !auth.Verify(raw, row.Hash) || !operatorTenantActive(auth.Role(row.Role), row.Tenant, row.TenantStatus) {
 		return auth.OperatorPrincipal{}, auth.ErrInvalidCredential
 	}
 	_, _ = s.DB.ExecContext(ctx, `UPDATE operator_api_keys SET last_used_at=NOW() WHERE api_key_id=$1`, row.ID)
 	return auth.OperatorPrincipal{APIKeyID: row.ID, TenantID: row.Tenant.String, Role: auth.Role(row.Role)}, nil
+}
+
+func operatorTenantActive(role auth.Role, tenant, status sql.NullString) bool {
+	if role == auth.PlatformAdmin {
+		return true
+	}
+	return tenant.Valid && tenant.String != "" && status.Valid && status.String == "ACTIVE"
 }
 
 func (s *RegistryStore) ResolveDevice(ctx context.Context, raw string) (auth.DevicePrincipal, error) {
@@ -7080,6 +9718,11 @@ func (s *RegistryStore) ListProjects(ctx context.Context, tenant string) ([]regi
 	err := s.DB.SelectContext(ctx, &v, `SELECT * FROM projects WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 100`, tenant)
 	return v, err
 }
+func (s *RegistryStore) ListProjectsPage(ctx context.Context, tenant string, limit int, cursor string) ([]registry.Project, error) {
+	v := []registry.Project{}
+	err := s.DB.SelectContext(ctx, &v, `SELECT * FROM projects WHERE tenant_id=$1 AND project_id>$2 ORDER BY project_id LIMIT $3`, tenant, cursor, limit)
+	return v, err
+}
 func (s *RegistryStore) GetProject(ctx context.Context, tenant, id string) (registry.Project, error) {
 	var v registry.Project
 	err := s.DB.GetContext(ctx, &v, `SELECT * FROM projects WHERE tenant_id=$1 AND project_id=$2`, tenant, id)
@@ -7116,6 +9759,15 @@ func (s *RegistryStore) CreateDevice(ctx context.Context, d registry.Device, act
 		return err
 	}
 	defer tx.Rollback()
+	if d.ProjectID != nil {
+		var exists bool
+		if err = tx.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM projects WHERE tenant_id=$1 AND project_id=$2)`, d.TenantID, *d.ProjectID); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO devices(tenant_id,device_id,project_id,device_type_id,display_name,lifecycle_status,firmware_version,software_version,model_version,metadata) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, d.TenantID, d.DeviceID, d.ProjectID, d.DeviceTypeID, d.DisplayName, d.LifecycleStatus, d.FirmwareVersion, d.SoftwareVersion, d.ModelVersion, d.Metadata)
 	if err != nil {
 		return mapPQ(err)
@@ -7152,7 +9804,7 @@ func (s *RegistryStore) UpdateDevice(ctx context.Context, tenant, id string, dis
 	return tx.Commit()
 }
 func (s *RegistryStore) ListDevices(ctx context.Context, tenant string, limit int, cursor, projectID, deviceType, lifecycle, capability string) ([]registry.Device, error) {
-	if limit < 1 || limit > 100 {
+	if limit < 1 || limit > 101 {
 		limit = 50
 	}
 	args := []interface{}{tenant, limit}
@@ -7213,6 +9865,29 @@ func (s *RegistryStore) ListCapabilities(ctx context.Context, tenant, id string)
 	v := []registry.Capability{}
 	err := s.DB.SelectContext(ctx, &v, `SELECT c.capability_id,c.display_name,c.description,dc.configuration,dc.enabled FROM device_capabilities dc JOIN capabilities c USING(capability_id) WHERE dc.tenant_id=$1 AND dc.device_id=$2 ORDER BY c.capability_id`, tenant, id)
 	return v, err
+}
+func (s *RegistryStore) ListCapabilitiesForDevices(ctx context.Context, tenant string, ids []string) (map[string][]registry.Capability, error) {
+	out := make(map[string][]registry.Capability, len(ids))
+	for _, id := range ids {
+		out[id] = []registry.Capability{}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := s.DB.QueryxContext(ctx, `SELECT dc.device_id,c.capability_id,c.display_name,c.description,dc.configuration,dc.enabled FROM device_capabilities dc JOIN capabilities c USING(capability_id) WHERE dc.tenant_id=$1 AND dc.device_id=ANY($2) ORDER BY dc.device_id,c.capability_id`, tenant, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var c registry.Capability
+		if err = rows.Scan(&id, &c.CapabilityID, &c.DisplayName, &c.Description, &c.Configuration, &c.Enabled); err != nil {
+			return nil, err
+		}
+		out[id] = append(out[id], c)
+	}
+	return out, rows.Err()
 }
 func (s *RegistryStore) AllCapabilities(ctx context.Context) ([]registry.Capability, error) {
 	v := []registry.Capability{}
@@ -7284,6 +9959,11 @@ func (s *RegistryStore) ListCredentials(ctx context.Context, tenant, id string) 
 	err := s.DB.SelectContext(ctx, &v, `SELECT credential_id,token_prefix,status,issued_at,expires_at,last_used_at,revoked_at FROM device_credentials WHERE tenant_id=$1 AND device_id=$2 ORDER BY issued_at DESC`, tenant, id)
 	return v, err
 }
+func (s *RegistryStore) ListCredentialsPage(ctx context.Context, tenant, id string, limit int, cursor string) ([]registry.CredentialMetadata, error) {
+	v := []registry.CredentialMetadata{}
+	err := s.DB.SelectContext(ctx, &v, `SELECT credential_id,token_prefix,status,issued_at,expires_at,last_used_at,revoked_at FROM device_credentials WHERE tenant_id=$1 AND device_id=$2 AND credential_id>$3 ORDER BY credential_id LIMIT $4`, tenant, id, cursor, limit)
+	return v, err
+}
 func (s *RegistryStore) RevokeCredential(ctx context.Context, tenant, id, credentialID, actor, requestID string) error {
 	tx, err := s.DB.BeginTxx(ctx, nil)
 	if err != nil {
@@ -7337,8 +10017,18 @@ func (s *RegistryStore) CreateTicket(ctx context.Context, tenant, id, credential
 	if err != nil {
 		return "", err
 	}
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO connection_tickets(ticket_prefix,ticket_hash,tenant_id,device_id,credential_id,expires_at) SELECT $1,$2,$3,$4,$5,NOW()+$6::interval WHERE EXISTS(SELECT 1 FROM devices WHERE tenant_id=$3 AND device_id=$4 AND lifecycle_status='ACTIVE')`, prefix, hash, tenant, id, credentialID, ttl.String())
-	return raw, err
+	result, err := s.DB.ExecContext(ctx, `INSERT INTO connection_tickets(ticket_prefix,ticket_hash,tenant_id,device_id,credential_id,expires_at)
+		SELECT $1,$2,$3,$4,$5,NOW()+$6::interval
+		WHERE EXISTS(SELECT 1 FROM device_credentials c JOIN devices d USING(tenant_id,device_id) JOIN tenants t USING(tenant_id)
+			WHERE c.credential_id=$5 AND c.tenant_id=$3 AND c.device_id=$4 AND c.status='ACTIVE'
+			AND (c.expires_at IS NULL OR c.expires_at>NOW()) AND d.lifecycle_status='ACTIVE' AND t.status='ACTIVE')`, prefix, hash, tenant, id, credentialID, ttl.String())
+	if err != nil {
+		return "", err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return "", ErrForbidden
+	}
+	return raw, nil
 }
 func (s *RegistryStore) ConsumeTicket(ctx context.Context, raw string) (auth.DevicePrincipal, error) {
 	prefix, err := auth.TokenPrefix(raw)
@@ -7353,7 +10043,14 @@ func (s *RegistryStore) ConsumeTicket(ctx context.Context, raw string) (auth.Dev
 	var p auth.DevicePrincipal
 	var hash []byte
 	var status string
-	err = tx.QueryRowxContext(ctx, `SELECT x.tenant_id,x.device_id,x.credential_id,d.device_type_id,COALESCE(d.project_id::text,''),x.ticket_hash,d.lifecycle_status FROM connection_tickets x JOIN devices d USING(tenant_id,device_id) JOIN tenants t USING(tenant_id) WHERE x.ticket_prefix=$1 AND x.consumed_at IS NULL AND x.expires_at>NOW() AND t.status='ACTIVE' FOR UPDATE OF x`, prefix).Scan(&p.TenantID, &p.DeviceID, &p.CredentialID, &p.DeviceType, &p.ProjectID, &hash, &status)
+	err = tx.QueryRowxContext(ctx, `SELECT x.tenant_id,x.device_id,x.credential_id,d.device_type_id,COALESCE(d.project_id::text,''),x.ticket_hash,d.lifecycle_status
+		FROM connection_tickets x
+		JOIN devices d USING(tenant_id,device_id)
+		JOIN tenants t USING(tenant_id)
+		JOIN device_credentials cr ON cr.credential_id=x.credential_id AND cr.tenant_id=x.tenant_id AND cr.device_id=x.device_id
+		WHERE x.ticket_prefix=$1 AND x.consumed_at IS NULL AND x.expires_at>NOW()
+		AND t.status='ACTIVE' AND d.lifecycle_status='ACTIVE' AND cr.status='ACTIVE'
+		AND (cr.expires_at IS NULL OR cr.expires_at>NOW()) FOR UPDATE OF x`, prefix).Scan(&p.TenantID, &p.DeviceID, &p.CredentialID, &p.DeviceType, &p.ProjectID, &hash, &status)
 	if err != nil || status != "ACTIVE" || !auth.Verify(raw, hash) {
 		return auth.DevicePrincipal{}, auth.ErrInvalidCredential
 	}
@@ -7376,8 +10073,19 @@ func (s *RegistryStore) CreateOperatorTicket(ctx context.Context, p auth.Operato
 	if err != nil {
 		return "", err
 	}
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO operator_connection_tickets(ticket_prefix,ticket_hash,api_key_id,tenant_id,role,expires_at) VALUES($1,$2,$3,$4,$5,NOW()+$6::interval)`, prefix, hash, p.APIKeyID, tenant, p.Role, ttl.String())
-	return raw, err
+	result, err := s.DB.ExecContext(ctx, `INSERT INTO operator_connection_tickets(ticket_prefix,ticket_hash,api_key_id,tenant_id,role,expires_at)
+		SELECT $1,$2,$3,$4,$5,NOW()+$6::interval WHERE EXISTS(
+			SELECT 1 FROM operator_api_keys k LEFT JOIN tenants kt ON kt.tenant_id=k.tenant_id
+			WHERE k.api_key_id=$3 AND k.status='ACTIVE' AND (k.expires_at IS NULL OR k.expires_at>NOW())
+			AND (k.role='PLATFORM_ADMIN' OR (k.tenant_id=$4 AND kt.status='ACTIVE')))
+		AND EXISTS(SELECT 1 FROM tenants WHERE tenant_id=$4)`, prefix, hash, p.APIKeyID, tenant, p.Role, ttl.String())
+	if err != nil {
+		return "", err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return "", ErrForbidden
+	}
+	return raw, nil
 }
 func (s *RegistryStore) ConsumeOperatorTicket(ctx context.Context, raw string) (auth.OperatorPrincipal, error) {
 	prefix, err := auth.TokenPrefix(raw)
@@ -7391,7 +10099,14 @@ func (s *RegistryStore) ConsumeOperatorTicket(ctx context.Context, raw string) (
 	defer tx.Rollback()
 	var p auth.OperatorPrincipal
 	var hash []byte
-	err = tx.QueryRowxContext(ctx, `SELECT api_key_id,tenant_id,role,ticket_hash FROM operator_connection_tickets WHERE ticket_prefix=$1 AND consumed_at IS NULL AND expires_at>NOW() FOR UPDATE`, prefix).Scan(&p.APIKeyID, &p.TenantID, &p.Role, &hash)
+	err = tx.QueryRowxContext(ctx, `SELECT x.api_key_id,x.tenant_id,x.role,x.ticket_hash
+		FROM operator_connection_tickets x
+		JOIN operator_api_keys k ON k.api_key_id=x.api_key_id AND k.role=x.role
+		LEFT JOIN tenants kt ON kt.tenant_id=k.tenant_id
+		WHERE x.ticket_prefix=$1 AND x.consumed_at IS NULL AND x.expires_at>NOW()
+		AND k.status='ACTIVE' AND (k.expires_at IS NULL OR k.expires_at>NOW())
+		AND (k.role='PLATFORM_ADMIN' OR (k.tenant_id=x.tenant_id AND kt.status='ACTIVE'))
+		FOR UPDATE OF x`, prefix).Scan(&p.APIKeyID, &p.TenantID, &p.Role, &hash)
 	if err != nil || !auth.Verify(raw, hash) {
 		return auth.OperatorPrincipal{}, auth.ErrInvalidCredential
 	}
@@ -7424,10 +10139,91 @@ func (s *RegistryStore) ListAudit(ctx context.Context, tenant string) ([]map[str
 	}
 	return out, rows.Err()
 }
+func (s *RegistryStore) ListAuditPage(ctx context.Context, tenant string, limit int, cursor string) ([]map[string]interface{}, error) {
+	query := `SELECT audit_id,tenant_id,actor_type,actor_id,action,resource_type,resource_id,request_id,outcome,metadata,created_at FROM audit_events WHERE tenant_id=$1`
+	args := []interface{}{tenant}
+	if cursor != "" {
+		parts := strings.SplitN(cursor, "|", 2)
+		if len(parts) != 2 {
+			return nil, ErrInvalidCursor
+		}
+		at, parseErr := time.Parse(time.RFC3339Nano, parts[0])
+		if parseErr != nil {
+			return nil, ErrInvalidCursor
+		}
+		query += ` AND (created_at,audit_id)<($2,$3)`
+		args = append(args, at, parts[1])
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(` ORDER BY created_at DESC,audit_id DESC LIMIT $%d`, len(args))
+	rows, err := s.DB.QueryxContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string]interface{}{}
+	for rows.Next() {
+		m := map[string]interface{}{}
+		if err = rows.MapScan(m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
 
 type OutboxEvent struct {
 	OutboxID, EventID, EventType, TenantID string
 	Payload                                []byte
+	AttemptCount                           int
+}
+
+type OutboxStatus struct {
+	PendingCount    int64      `json:"pending_count"`
+	FailedCount     int64      `json:"failed_count"`
+	OldestPendingAt *time.Time `json:"oldest_pending_at,omitempty"`
+	LastPublishedAt *time.Time `json:"last_successful_publish,omitempty"`
+	LastFailedAt    *time.Time `json:"last_failure,omitempty"`
+}
+
+func (s *RegistryStore) OutboxStatus(ctx context.Context, tenant string) (OutboxStatus, error) {
+	var v OutboxStatus
+	err := s.DB.QueryRowxContext(ctx, `SELECT
+		COUNT(*) FILTER (WHERE status IN('PENDING','RETRY_PENDING')),
+		COUNT(*) FILTER (WHERE status='FAILED'),
+		MIN(created_at) FILTER (WHERE status IN('PENDING','RETRY_PENDING')),
+		MAX(published_at),
+		MAX(last_failed_at)
+		FROM outbox_events WHERE ($1='' OR tenant_id=$1)`, tenant).Scan(&v.PendingCount, &v.FailedCount, &v.OldestPendingAt, &v.LastPublishedAt, &v.LastFailedAt)
+	return v, err
+}
+
+func (s *RegistryStore) RetryFailedOutbox(ctx context.Context, tenant, id, actor, requestID string) error {
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var rowTenant, eventID string
+	err = tx.QueryRowContext(ctx, `SELECT tenant_id,event_id FROM outbox_events WHERE outbox_id=$1 AND status='FAILED' AND ($2='' OR tenant_id=$2) FOR UPDATE`, id, tenant).Scan(&rowTenant, &eventID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE outbox_events SET status='PENDING',attempt_count=0,next_attempt_at=NOW(),last_error=NULL WHERE outbox_id=$1 AND status='FAILED'`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	metadata, _ := json.Marshal(map[string]string{"event_id": eventID})
+	if _, err = tx.ExecContext(ctx, `INSERT INTO audit_events(audit_id,tenant_id,actor_type,actor_id,action,resource_type,resource_id,request_id,outcome,metadata) VALUES($1,$2,'OPERATOR',$3,'OUTBOX_RETRY_REQUESTED','outbox_event',$4,$5,'SUCCESS',$6)`, auth.NewID(), rowTenant, actor, id, requestID, metadata); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *RegistryStore) ClaimOutbox(ctx context.Context, limit int) ([]OutboxEvent, error) {
@@ -7439,14 +10235,14 @@ func (s *RegistryStore) ClaimOutbox(ctx context.Context, limit int) ([]OutboxEve
 		return nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryxContext(ctx, `SELECT outbox_id,event_id,event_type,tenant_id,payload FROM outbox_events WHERE status IN('PENDING','RETRY_PENDING') AND next_attempt_at<=NOW() ORDER BY CASE WHEN event_type IN('command.created.v1','command.retry.requested.v1') THEN 0 ELSE 1 END,created_at LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
+	rows, err := tx.QueryxContext(ctx, `SELECT outbox_id,event_id,event_type,tenant_id,payload,attempt_count FROM outbox_events WHERE status IN('PENDING','RETRY_PENDING') AND next_attempt_at<=NOW() ORDER BY CASE WHEN event_type IN('command.created.v1','command.retry.requested.v1') THEN 0 ELSE 1 END,created_at LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
 	if err != nil {
 		return nil, err
 	}
 	events := []OutboxEvent{}
 	for rows.Next() {
 		var e OutboxEvent
-		if err = rows.Scan(&e.OutboxID, &e.EventID, &e.EventType, &e.TenantID, &e.Payload); err != nil {
+		if err = rows.Scan(&e.OutboxID, &e.EventID, &e.EventType, &e.TenantID, &e.Payload, &e.AttemptCount); err != nil {
 			return nil, err
 		}
 		events = append(events, e)
@@ -7471,12 +10267,152 @@ func (s *RegistryStore) MarkOutboxPublishedBatch(ctx context.Context, ids []stri
 	_, err := s.DB.ExecContext(ctx, `UPDATE outbox_events SET status='PUBLISHED',published_at=NOW(),last_error=NULL WHERE outbox_id=ANY($1)`, pq.Array(ids))
 	return err
 }
-func (s *RegistryStore) MarkOutboxFailed(ctx context.Context, id string, errText string) error {
+func (s *RegistryStore) MarkOutboxFailed(ctx context.Context, id string, errText string, delay time.Duration) error {
 	if len(errText) > 500 {
 		errText = errText[:500]
 	}
-	_, err := s.DB.ExecContext(ctx, `UPDATE outbox_events SET status=CASE WHEN attempt_count>=10 THEN 'FAILED' ELSE 'RETRY_PENDING' END,last_error=$2,next_attempt_at=NOW()+INTERVAL '5 seconds' WHERE outbox_id=$1`, id, strings.ReplaceAll(errText, "\n", " "))
+	_, err := s.DB.ExecContext(ctx, `UPDATE outbox_events SET status=CASE WHEN attempt_count>=10 THEN 'FAILED' ELSE 'RETRY_PENDING' END,last_error=$2,last_failed_at=NOW(),next_attempt_at=NOW()+$3::interval WHERE outbox_id=$1`, id, strings.ReplaceAll(errText, "\n", " "), delay.String())
 	return err
+}
+```
+
+---
+
+## internal\adapter\repository\reconciliation_lifecycle_integration_test.go
+
+```
+package repository
+
+import (
+	"context"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+)
+
+func TestReconciliationTransitionsIncludeAuditAndOutboxExactlyOnce(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	s, err := NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	tenant := "reconcile-" + auth.NewID()
+	device := "device-" + auth.NewID()
+	actor := auth.NewID()
+	pendingTask, assignedTask, commandID := auth.NewID(), auth.NewID(), auth.NewID()
+	defer func() {
+		_, _ = s.DB.Exec(`DELETE FROM outbox_events WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM audit_events WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM command_attempts WHERE command_id=$1`, commandID)
+		_, _ = s.DB.Exec(`DELETE FROM commands WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM device_assignments WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM tasks WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM devices WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM operator_api_keys WHERE api_key_id=$1`, actor)
+		_, _ = s.DB.Exec(`DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}()
+	_, err = s.DB.Exec(`INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant)
+	if err == nil {
+		_, err = s.DB.Exec(`INSERT INTO operator_api_keys(api_key_id,name,token_prefix,token_hash,role,status) VALUES($1,'reconciler-test',$2,$3,'PLATFORM_ADMIN','ACTIVE')`, actor, "reconcile"+actor[:8], auth.Hash("unused"))
+	}
+	if err == nil {
+		_, err = s.DB.Exec(`INSERT INTO devices(tenant_id,device_id,device_type_id,display_name,lifecycle_status) VALUES($1,$2,'delivery_drone',$2,'ACTIVE')`, tenant, device)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Minute)
+	_, err = s.DB.Exec(`INSERT INTO tasks(task_id,tenant_id,task_type,priority,requirements,target,status,correlation_id,created_by,expires_at) VALUES($1,$3,'CAPTURE_IMAGE','NORMAL','{}','{}','PENDING',$5,$7,$4),($2,$3,'CAPTURE_IMAGE','NORMAL','{}','{}','ASSIGNED',$6,$7,$4)`, pendingTask, assignedTask, tenant, past, pendingTask, assignedTask, actor)
+	if err == nil {
+		_, err = s.DB.Exec(`INSERT INTO device_assignments(assignment_id,tenant_id,device_id,task_id,status,lease_expires_at) VALUES($1,$2,$3,$4,'ACTIVE',NOW()+INTERVAL '1 hour')`, auth.NewID(), tenant, device, assignedTask)
+	}
+	if err == nil {
+		_, err = s.DB.Exec(`INSERT INTO commands(command_id,tenant_id,device_id,task_id,command_type,payload,status,sequence_number,correlation_id,causation_id,attempt_count,max_attempts,created_at,available_at,sent_at,expires_at) VALUES($1,$2,$3,$4,'CAPTURE_IMAGE','{}','DELIVERED',1,$5,$6,3,3,NOW(),NOW(),NOW()-INTERVAL '1 minute',NOW()+INTERVAL '1 hour')`, commandID, tenant, device, assignedTask, commandID, assignedTask)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = s.FailExpiredPendingTasks(ctx); _ = s.ReconcileCommands(ctx, time.Second) }()
+	}
+	wg.Wait()
+	var pStatus, cStatus, aStatus string
+	_ = s.DB.Get(&pStatus, `SELECT status FROM tasks WHERE task_id=$1`, pendingTask)
+	_ = s.DB.Get(&cStatus, `SELECT status FROM commands WHERE command_id=$1`, commandID)
+	_ = s.DB.Get(&aStatus, `SELECT status FROM device_assignments WHERE task_id=$1`, assignedTask)
+	if pStatus != "EXPIRED" || cStatus != "FAILED" || aStatus != "RELEASED" {
+		t.Fatalf("pending=%s command=%s assignment=%s", pStatus, cStatus, aStatus)
+	}
+	for _, resource := range []string{pendingTask, assignedTask, commandID} {
+		var audits, outbox int
+		_ = s.DB.Get(&audits, `SELECT COUNT(*) FROM audit_events WHERE tenant_id=$1 AND resource_id=$2`, tenant, resource)
+		_ = s.DB.Get(&outbox, `SELECT COUNT(*) FROM outbox_events WHERE tenant_id=$1 AND aggregate_id=$2`, tenant, resource)
+		if audits != 1 || outbox != 1 {
+			t.Fatalf("resource %s audit=%d outbox=%d", resource, audits, outbox)
+		}
+	}
+}
+
+func TestDueCommandRenotificationIsDuplicateSafe(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	s, err := NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	tenant := "renotify-" + auth.NewID()
+	device := "device-" + auth.NewID()
+	actor := auth.NewID()
+	taskID, commandID := auth.NewID(), auth.NewID()
+	defer func() {
+		_, _ = s.DB.Exec(`DELETE FROM outbox_events WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM commands WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM tasks WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM devices WHERE tenant_id=$1`, tenant)
+		_, _ = s.DB.Exec(`DELETE FROM operator_api_keys WHERE api_key_id=$1`, actor)
+		_, _ = s.DB.Exec(`DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}()
+	_, err = s.DB.Exec(`INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant)
+	if err == nil {
+		_, err = s.DB.Exec(`INSERT INTO operator_api_keys(api_key_id,name,token_prefix,token_hash,role,status) VALUES($1,'renotify-test',$2,$3,'PLATFORM_ADMIN','ACTIVE')`, actor, "renotify"+actor[:8], auth.Hash("unused"))
+	}
+	if err == nil {
+		_, err = s.DB.Exec(`INSERT INTO devices(tenant_id,device_id,device_type_id,display_name,lifecycle_status) VALUES($1,$2,'delivery_drone',$2,'ACTIVE')`, tenant, device)
+	}
+	if err == nil {
+		_, err = s.DB.Exec(`INSERT INTO tasks(task_id,tenant_id,task_type,priority,requirements,target,status,correlation_id,created_by,expires_at) VALUES($1,$2,'CAPTURE_IMAGE','NORMAL','{}','{}','ASSIGNED',$3,$4,NOW()+INTERVAL '1 hour')`, taskID, tenant, taskID, actor)
+	}
+	if err == nil {
+		_, err = s.DB.Exec(`INSERT INTO commands(command_id,tenant_id,device_id,task_id,command_type,payload,status,sequence_number,correlation_id,causation_id,expires_at) VALUES($1,$2,$3,$4,'CAPTURE_IMAGE','{}','PENDING',1,$5,$6,NOW()+INTERVAL '1 hour')`, commandID, tenant, device, taskID, commandID, taskID)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RenotifyDueCommands(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RenotifyDueCommands(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	_ = s.DB.Get(&count, `SELECT COUNT(*) FROM outbox_events WHERE aggregate_id=$1 AND event_id=$2`, commandID, commandID+":notify:1")
+	if count != 1 {
+		t.Fatalf("notifications=%d", count)
+	}
 }
 ```
 
@@ -7620,6 +10556,394 @@ func splitMember(member string) []string {
 
 ---
 
+## internal\adapter\repository\redis_subscriber.go
+
+```
+package repository
+
+import (
+	"context"
+	"math/rand"
+	"sync"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type RedisSubscriberState struct {
+	Running        bool      `json:"running"`
+	Connected      bool      `json:"connected"`
+	LastSuccess    time.Time `json:"last_success,omitempty"`
+	LastError      string    `json:"last_error,omitempty"`
+	ReconnectCount uint64    `json:"reconnect_count"`
+}
+
+type redisSubscription interface {
+	Receive(context.Context) (interface{}, error)
+	ReceiveMessage(context.Context) (*redis.Message, error)
+	Close() error
+}
+
+type redisSubscriptionFactory func(context.Context, string) redisSubscription
+
+type ResilientRedisSubscriber struct {
+	factory redisSubscriptionFactory
+	channel string
+	minWait time.Duration
+	maxWait time.Duration
+
+	mu    sync.RWMutex
+	state RedisSubscriberState
+}
+
+func NewResilientRedisSubscriber(client *redis.Client, channel string) *ResilientRedisSubscriber {
+	return newResilientRedisSubscriber(func(ctx context.Context, channel string) redisSubscription {
+		return client.Subscribe(ctx, channel)
+	}, channel, 100*time.Millisecond, 5*time.Second)
+}
+
+func newResilientRedisSubscriber(factory redisSubscriptionFactory, channel string, minWait, maxWait time.Duration) *ResilientRedisSubscriber {
+	return &ResilientRedisSubscriber{factory: factory, channel: channel, minWait: minWait, maxWait: maxWait}
+}
+
+func (s *ResilientRedisSubscriber) Run(ctx context.Context, consume func(*redis.Message)) {
+	s.setRunning(true)
+	defer s.setRunning(false)
+	wait := s.minWait
+	for ctx.Err() == nil {
+		subscription := s.factory(ctx, s.channel)
+		if _, err := subscription.Receive(ctx); err != nil {
+			_ = subscription.Close()
+			if !s.failed(ctx, err, wait) {
+				return
+			}
+			wait = nextSubscriberWait(wait, s.maxWait)
+			continue
+		}
+		s.connected()
+		wait = s.minWait
+		for ctx.Err() == nil {
+			message, err := subscription.ReceiveMessage(ctx)
+			if err != nil {
+				_ = subscription.Close()
+				if !s.failed(ctx, err, wait) {
+					return
+				}
+				wait = nextSubscriberWait(wait, s.maxWait)
+				break
+			}
+			s.succeeded()
+			consume(message)
+		}
+	}
+}
+
+func (s *ResilientRedisSubscriber) Healthy() bool {
+	state := s.State()
+	return state.Running && state.Connected
+}
+
+func (s *ResilientRedisSubscriber) State() RedisSubscriberState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state
+}
+
+func (s *ResilientRedisSubscriber) setRunning(running bool) {
+	s.mu.Lock()
+	s.state.Running = running
+	if !running {
+		s.state.Connected = false
+	}
+	s.mu.Unlock()
+}
+
+func (s *ResilientRedisSubscriber) connected() {
+	s.mu.Lock()
+	s.state.Connected = true
+	s.state.LastSuccess = time.Now().UTC()
+	s.state.LastError = ""
+	s.mu.Unlock()
+}
+
+func (s *ResilientRedisSubscriber) succeeded() {
+	s.mu.Lock()
+	s.state.LastSuccess = time.Now().UTC()
+	s.mu.Unlock()
+}
+
+func (s *ResilientRedisSubscriber) failed(ctx context.Context, err error, wait time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	s.mu.Lock()
+	s.state.Connected = false
+	s.state.LastError = err.Error()
+	s.state.ReconnectCount++
+	s.mu.Unlock()
+	jitter := time.Duration(rand.Int63n(max(int64(wait/2), 1)))
+	timer := time.NewTimer(wait + jitter)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func nextSubscriberWait(current, maximum time.Duration) time.Duration {
+	current *= 2
+	if current > maximum {
+		return maximum
+	}
+	return current
+}
+```
+
+---
+
+## internal\adapter\repository\redis_subscriber_test.go
+
+```
+package repository
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type receiveResult struct {
+	message *redis.Message
+	err     error
+}
+
+type scriptedRedisSubscription struct {
+	confirmErr error
+	results    []receiveResult
+	index      int
+}
+
+func (s *scriptedRedisSubscription) Receive(context.Context) (interface{}, error) {
+	return &redis.Subscription{}, s.confirmErr
+}
+
+func (s *scriptedRedisSubscription) ReceiveMessage(ctx context.Context) (*redis.Message, error) {
+	if s.index < len(s.results) {
+		result := s.results[s.index]
+		s.index++
+		return result.message, result.err
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (s *scriptedRedisSubscription) Close() error { return nil }
+
+func TestResilientRedisSubscriberRecoversAfterRepeatedFailures(t *testing.T) {
+	subscriptions := []redisSubscription{
+		&scriptedRedisSubscription{results: []receiveResult{{err: errors.New("connection reset")}}},
+		&scriptedRedisSubscription{confirmErr: errors.New("redis unavailable")},
+		&scriptedRedisSubscription{results: []receiveResult{{message: &redis.Message{Channel: "commands", Payload: "recovered"}}}},
+	}
+	var mu sync.Mutex
+	factoryCalls := 0
+	factory := func(context.Context, string) redisSubscription {
+		mu.Lock()
+		defer mu.Unlock()
+		index := factoryCalls
+		factoryCalls++
+		if index >= len(subscriptions) {
+			index = len(subscriptions) - 1
+		}
+		return subscriptions[index]
+	}
+	subscriber := newResilientRedisSubscriber(factory, "commands", time.Millisecond, 4*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	received := make(chan string, 1)
+	go func() {
+		defer close(done)
+		subscriber.Run(ctx, func(message *redis.Message) { received <- message.Payload })
+	}()
+
+	select {
+	case payload := <-received:
+		if payload != "recovered" {
+			t.Fatalf("payload=%q", payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subscriber did not recover")
+	}
+	state := subscriber.State()
+	if !state.Running || !state.Connected || state.ReconnectCount != 2 || state.LastSuccess.IsZero() {
+		t.Fatalf("unexpected recovered state: %+v", state)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subscriber did not stop cleanly")
+	}
+	if subscriber.State().Running {
+		t.Fatal("subscriber still reports running after cancellation")
+	}
+}
+
+func TestResilientRedisSubscriberCancellationInterruptsBackoff(t *testing.T) {
+	subscriber := newResilientRedisSubscriber(func(context.Context, string) redisSubscription {
+		return &scriptedRedisSubscription{confirmErr: errors.New("redis unavailable")}
+	}, "spatial:updates", time.Minute, time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		subscriber.Run(ctx, func(*redis.Message) {})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for subscriber.State().ReconnectCount == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("cancellation did not interrupt retry backoff")
+	}
+}
+```
+
+---
+
+## internal\adapter\repository\ticket_authority_integration_test.go
+
+```
+package repository
+
+import (
+	"context"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+)
+
+func TestTicketsRevalidateCurrentAuthority(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	store, err := NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	suffix := auth.NewID()
+	tenant, device, credential, keyID := "b004-"+suffix, "device", auth.NewID(), auth.NewID()
+	deviceRaw, devicePrefix, deviceHash, _ := auth.GenerateToken("dev")
+	operatorRaw, operatorPrefix, operatorHash, _ := auth.GenerateToken("op")
+	cleanup := func() {
+		store.DB.ExecContext(ctx, `DELETE FROM operator_connection_tickets WHERE api_key_id=$1`, keyID)
+		store.DB.ExecContext(ctx, `DELETE FROM connection_tickets WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM device_credentials WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM operator_api_keys WHERE api_key_id=$1`, keyID)
+		store.DB.ExecContext(ctx, `DELETE FROM devices WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}
+	defer cleanup()
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO devices(tenant_id,device_id,device_type_id,display_name,lifecycle_status) VALUES($1,$2,'connected_vehicle',$2,'ACTIVE')`, tenant, device); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO device_credentials(credential_id,tenant_id,device_id,token_prefix,token_hash,status) VALUES($1,$2,$3,$4,$5,'ACTIVE')`, credential, tenant, device, devicePrefix, deviceHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO operator_api_keys(api_key_id,tenant_id,name,token_prefix,token_hash,role,status) VALUES($1,$2,'test',$3,$4,'VIEWER','ACTIVE')`, keyID, tenant, operatorPrefix, operatorHash); err != nil {
+		t.Fatal(err)
+	}
+
+	validDevice, err := store.CreateTicket(ctx, tenant, device, credential, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ConsumeTicket(ctx, validDevice); err != nil {
+		t.Fatalf("valid device ticket: %v", err)
+	}
+	if _, err = store.ConsumeTicket(ctx, validDevice); !errors.Is(err, auth.ErrInvalidCredential) {
+		t.Fatalf("reused device ticket: %v", err)
+	}
+	revokedDevice, err := store.CreateTicket(ctx, tenant, device, credential, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `UPDATE device_credentials SET status='REVOKED',revoked_at=NOW() WHERE credential_id=$1`, credential); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ConsumeTicket(ctx, revokedDevice); !errors.Is(err, auth.ErrInvalidCredential) {
+		t.Fatalf("revoked device ticket: %v", err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `UPDATE device_credentials SET status='ACTIVE',revoked_at=NULL WHERE credential_id=$1`, credential); err != nil {
+		t.Fatal(err)
+	}
+	expiredDevice, err := store.CreateTicket(ctx, tenant, device, credential, -time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ConsumeTicket(ctx, expiredDevice); !errors.Is(err, auth.ErrInvalidCredential) {
+		t.Fatalf("expired device ticket: %v", err)
+	}
+
+	principal := auth.OperatorPrincipal{APIKeyID: keyID, TenantID: tenant, Role: auth.Viewer}
+	validOperator, err := store.CreateOperatorTicket(ctx, principal, tenant, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ConsumeOperatorTicket(ctx, validOperator); err != nil {
+		t.Fatalf("valid operator ticket: %v", err)
+	}
+	if _, err = store.ConsumeOperatorTicket(ctx, validOperator); !errors.Is(err, auth.ErrInvalidCredential) {
+		t.Fatalf("reused operator ticket: %v", err)
+	}
+	suspendedOperator, err := store.CreateOperatorTicket(ctx, principal, tenant, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `UPDATE tenants SET status='SUSPENDED' WHERE tenant_id=$1`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ConsumeOperatorTicket(ctx, suspendedOperator); !errors.Is(err, auth.ErrInvalidCredential) {
+		t.Fatalf("suspended tenant ticket: %v", err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `UPDATE tenants SET status='ACTIVE' WHERE tenant_id=$1`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	revokedOperator, err := store.CreateOperatorTicket(ctx, principal, tenant, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `UPDATE operator_api_keys SET status='REVOKED',revoked_at=NOW() WHERE api_key_id=$1`, keyID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ConsumeOperatorTicket(ctx, revokedOperator); !errors.Is(err, auth.ErrInvalidCredential) {
+		t.Fatalf("revoked operator ticket: %v", err)
+	}
+	_ = deviceRaw
+	_ = operatorRaw
+}
+```
+
+---
+
 ## internal\application\dispatch\dispatcher.go
 
 ```
@@ -7642,15 +10966,34 @@ import (
 
 type Dispatcher struct {
 	reader *kafka.Reader
+	dlq    *kafka.Writer
 	redis  *redis.Client
 	owners *repository.ConnectionOwnershipStore
 	health atomic.Int64
 	done   chan struct{}
 }
 
+func decodeCommandMessage(message kafka.Message) (command.Envelope, string, bool) {
+	var envelope command.Envelope
+	if json.Unmarshal(message.Value, &envelope) != nil {
+		return envelope, "MALFORMED_ENVELOPE", false
+	}
+	if envelope.SchemaVersion != command.SchemaVersion {
+		return envelope, "UNSUPPORTED_SCHEMA", false
+	}
+	if envelope.FrameType != "COMMAND" || envelope.PartitionKey() != string(message.Key) {
+		return envelope, "INVALID_ENVELOPE", false
+	}
+	return envelope, "", true
+}
+func quarantineValue(message kafka.Message, envelope command.Envelope, errorCode string) []byte {
+	v, _ := json.Marshal(map[string]any{"command_id": envelope.CommandID, "event_identity": envelope.CorrelationID, "source_topic": message.Topic, "source_partition": message.Partition, "source_offset": message.Offset, "error_code": errorCode, "failed_at": time.Now().UTC()})
+	return v
+}
+
 func New(broker string, redisClient *redis.Client, owners *repository.ConnectionOwnershipStore) *Dispatcher {
 	reader := kafka.NewReader(kafka.ReaderConfig{Brokers: []string{broker}, Topic: outbox.CommandTopic, GroupID: "polaris-command-dispatcher", MinBytes: 1, MaxBytes: 10e6, CommitInterval: 0})
-	d := &Dispatcher{reader: reader, redis: redisClient, owners: owners, done: make(chan struct{})}
+	d := &Dispatcher{reader: reader, dlq: &kafka.Writer{Addr: kafka.TCP(broker), Topic: outbox.CommandDLQTopic, Balancer: &kafka.Hash{}}, redis: redisClient, owners: owners, done: make(chan struct{})}
 	d.health.Store(time.Now().UnixMilli())
 	return d
 }
@@ -7658,6 +11001,7 @@ func New(broker string, redisClient *redis.Client, owners *repository.Connection
 func (d *Dispatcher) Start(ctx context.Context) {
 	defer close(d.done)
 	defer d.reader.Close()
+	defer d.dlq.Close()
 	for {
 		message, err := d.reader.FetchMessage(ctx)
 		if err != nil {
@@ -7667,9 +11011,25 @@ func (d *Dispatcher) Start(ctx context.Context) {
 			slog.Error("command dispatcher fetch failed", "error", err)
 			continue
 		}
-		var envelope command.Envelope
-		if json.Unmarshal(message.Value, &envelope) != nil || envelope.FrameType != "COMMAND" || envelope.PartitionKey() != string(message.Key) {
+		envelope, errorCode, valid := decodeCommandMessage(message)
+		if !valid {
 			slog.Error("invalid durable command envelope", "partition", message.Partition, "offset", message.Offset)
+			quarantine := quarantineValue(message, envelope, errorCode)
+			for {
+				err = d.dlq.WriteMessages(ctx, kafka.Message{Key: message.Key, Value: quarantine})
+				if err == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				slog.Error("command quarantine publication failed", "partition", message.Partition, "offset", message.Offset, "error", err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
+			}
 			if err = d.reader.CommitMessages(ctx, message); err != nil {
 				slog.Error("invalid command offset commit failed", "error", err)
 			}
@@ -7709,6 +11069,162 @@ func (d *Dispatcher) Wait(ctx context.Context) error {
 
 ---
 
+## internal\application\dispatch\dispatcher_test.go
+
+```
+package dispatch
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/command"
+	"github.com/segmentio/kafka-go"
+)
+
+func TestCommandPoisonClassificationAndBoundedQuarantine(t *testing.T) {
+	malformed := kafka.Message{Topic: "device.command.v1", Partition: 2, Offset: 42, Key: []byte("t:d"), Value: []byte(`{"secret":"do-not-copy"`)}
+	envelope, code, ok := decodeCommandMessage(malformed)
+	if ok || code != "MALFORMED_ENVELOPE" {
+		t.Fatalf("ok=%v code=%s", ok, code)
+	}
+	raw := quarantineValue(malformed, envelope, code)
+	if strings.Contains(string(raw), "do-not-copy") {
+		t.Fatal("quarantine copied source payload")
+	}
+	var metadata map[string]any
+	if json.Unmarshal(raw, &metadata) != nil || metadata["source_offset"].(float64) != 42 || metadata["error_code"] != "MALFORMED_ENVELOPE" {
+		t.Fatalf("metadata=%s", raw)
+	}
+	unsupported := command.Envelope{FrameType: "COMMAND", SchemaVersion: command.SchemaVersion + 1, TenantID: "t", DeviceID: "d"}
+	value, _ := json.Marshal(unsupported)
+	_, code, ok = decodeCommandMessage(kafka.Message{Key: []byte("t:d"), Value: value})
+	if ok || code != "UNSUPPORTED_SCHEMA" {
+		t.Fatalf("ok=%v code=%s", ok, code)
+	}
+	valid := command.Envelope{FrameType: "COMMAND", SchemaVersion: command.SchemaVersion, TenantID: "t", DeviceID: "d"}
+	value, _ = json.Marshal(valid)
+	decoded, code, ok := decodeCommandMessage(kafka.Message{Key: []byte("t:d"), Value: value})
+	if !ok || code != "" || decoded.DeviceID != "d" {
+		t.Fatalf("valid rejected code=%s", code)
+	}
+}
+```
+
+---
+
+## internal\application\orchestration\candidate_pagination_integration_test.go
+
+```
+package orchestration
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/Akashpg-M/polaris/backend/internal/core/extension"
+	taskcore "github.com/Akashpg-M/polaris/backend/internal/core/task"
+	"github.com/redis/go-redis/v9"
+)
+
+type orderedCandidateProvider struct{}
+
+func (orderedCandidateProvider) Name() string                             { return "ordered-test" }
+func (orderedCandidateProvider) Supports(extension.CandidateRequest) bool { return true }
+func (orderedCandidateProvider) Candidates(_ context.Context, request extension.CandidateRequest) ([]extension.Candidate, error) {
+	result := make([]extension.Candidate, 0, len(request.EligibleDeviceIDs))
+	for _, id := range request.EligibleDeviceIDs {
+		result = append(result, extension.Candidate{DeviceID: id})
+	}
+	return result, nil
+}
+
+func TestCandidateEvaluationContinuesPastFirstFifty(t *testing.T) {
+	dsn, redisAddress := os.Getenv("TEST_POSTGRES_URL"), os.Getenv("TEST_REDIS_ADDR")
+	if dsn == "" || redisAddress == "" {
+		t.Skip("TEST_POSTGRES_URL and TEST_REDIS_ADDR are required")
+	}
+	store, err := repository.NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	client := redis.NewClient(&redis.Options{Addr: redisAddress, DB: 12})
+	defer client.Close()
+	ctx := context.Background()
+	tenant, actor := "candidate-"+auth.NewID(), auth.NewID()
+	defer func() {
+		_ = client.FlushDB(ctx).Err()
+		_, _ = store.DB.Exec(`DELETE FROM command_attempts WHERE command_id IN(SELECT command_id FROM commands WHERE tenant_id=$1)`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM commands WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM device_assignments WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM outbox_events WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM audit_events WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM tasks WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM device_capabilities WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM devices WHERE tenant_id=$1`, tenant)
+		_, _ = store.DB.Exec(`DELETE FROM operator_api_keys WHERE api_key_id=$1`, actor)
+		_, _ = store.DB.Exec(`DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}()
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO operator_api_keys(api_key_id,name,token_prefix,token_hash,role,status) VALUES($1,'candidate-test',$2,$3,'PLATFORM_ADMIN','ACTIVE')`, actor, "cand"+actor[:8], auth.Hash("unused")); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := store.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 51; index++ {
+		id := fmt.Sprintf("device-%03d", index)
+		if _, err = tx.ExecContext(ctx, `INSERT INTO devices(tenant_id,device_id,device_type_id,display_name,lifecycle_status) VALUES($1,$2,'connected_vehicle',$2,'ACTIVE')`, tenant, id); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO device_capabilities(tenant_id,device_id,capability_id) VALUES($1,$2,'capture_image')`, tenant, id); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	eligibleID := "device-050"
+	reported, _ := json.Marshal(map[string]interface{}{"lat": 13.0, "lon": 80.0, "energy_percent": 90})
+	if err = client.HSet(ctx, "polaris:twin:"+tenant+":"+eligibleID, "connectivity_status", "ONLINE", "reported_state", string(reported)).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	create := func(service *Service) CreateResult {
+		result, createErr := service.CreateTask(ctx, tenant, auth.OperatorPrincipal{APIKeyID: actor, Role: auth.PlatformAdmin}, auth.NewID(), CreateTaskInput{
+			TaskType: "CAPTURE_IMAGE", Priority: "NORMAL", Requirements: taskcore.Requirements{}, Target: json.RawMessage(`{}`), ExpiresAt: time.Now().Add(time.Hour),
+		})
+		if createErr != nil || result.Command == nil || result.Task.AssignedDeviceID == nil || *result.Task.AssignedDeviceID != eligibleID {
+			t.Fatalf("candidate after page one was not assigned: result=%+v err=%v", result, createErr)
+		}
+		return result
+	}
+	first := create(NewService(store, client, 3, NewMetrics()))
+	if _, err = store.DB.ExecContext(ctx, `UPDATE device_assignments SET status='RELEASED' WHERE task_id=$1`, first.Task.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	registry := extension.NewRegistry()
+	registry.RegisterCandidateProvider(orderedCandidateProvider{})
+	registry.RegisterTaskPlanner(extension.DefaultTaskPlanner{})
+	create(NewServiceWithRegistry(store, client, 3, NewMetrics(), registry))
+}
+```
+
+---
+
 ## internal\application\orchestration\metrics.go
 
 ```
@@ -7730,6 +11246,36 @@ func (m *Metrics) Snapshot() map[string]int64 {
 		"commands_created_total": m.CommandsCreated.Load(), "commands_delivered_total": m.CommandsDelivered.Load(), "commands_acknowledged_total": m.CommandsAcknowledged.Load(),
 		"commands_retried_total": m.CommandsRetried.Load(), "commands_expired_total": m.CommandsExpired.Load(), "commands_failed_total": m.CommandsFailed.Load(),
 		"active_device_connections": m.ActiveConnections.Load(), "pending_commands": m.PendingCommands.Load(),
+	}
+}
+```
+
+---
+
+## internal\application\orchestration\project_scope_test.go
+
+```
+package orchestration
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	taskcore "github.com/Akashpg-M/polaris/backend/internal/core/task"
+)
+
+func TestCreateTaskRejectsConflictingProjectScopesBeforePersistence(t *testing.T) {
+	service := &Service{}
+	projectA := "project-a"
+	_, err := service.CreateTask(context.Background(), "tenant-a", auth.OperatorPrincipal{}, "request", CreateTaskInput{
+		ProjectID: &projectA, TaskType: "CAPTURE_IMAGE", Priority: "NORMAL",
+		Requirements: taskcore.Requirements{ProjectID: "project-b"}, Target: json.RawMessage(`{}`), ExpiresAt: time.Now().Add(time.Minute),
+	})
+	if err != ErrInvalidTask {
+		t.Fatalf("expected invalid task, got %v", err)
 	}
 }
 ```
@@ -7779,9 +11325,15 @@ type CreateTaskInput struct {
 }
 
 type CreateResult struct {
-	Task    taskcore.Task   `json:"task"`
-	Command *command.Record `json:"command,omitempty"`
-	Timing  *TaskPathTiming `json:"timing,omitempty"`
+	Task       taskcore.Task      `json:"task"`
+	Command    *command.Record    `json:"command,omitempty"`
+	Scheduling *SchedulingOutcome `json:"scheduling,omitempty"`
+	Timing     *TaskPathTiming    `json:"timing,omitempty"`
+}
+
+type SchedulingOutcome struct {
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type TaskPathTiming struct {
@@ -7845,11 +11397,22 @@ func (s *Service) CreateTask(ctx context.Context, tenant string, principal auth.
 		if in.Requirements.PlanningMode != taskcore.PlanningDeviceLocal && in.Requirements.PlanningMode != taskcore.PlanningPolarisRequired {
 			return CreateResult{}, ErrInvalidTask
 		}
+		if in.Requirements.PlanningMode == taskcore.PlanningPolarisRequired {
+			if _, _, ok := targetCoordinates(in.Target); !ok {
+				return CreateResult{}, ErrInvalidTask
+			}
+		}
 	} else if in.Requirements.PlanningMode != "" {
 		return CreateResult{}, ErrInvalidTask
 	}
-	if in.ProjectID != nil && in.Requirements.ProjectID == "" {
+	if in.ProjectID != nil && in.Requirements.ProjectID != "" && *in.ProjectID != in.Requirements.ProjectID {
+		return CreateResult{}, ErrInvalidTask
+	}
+	if in.ProjectID != nil {
 		in.Requirements.ProjectID = *in.ProjectID
+	} else if in.Requirements.ProjectID != "" {
+		projectID := in.Requirements.ProjectID
+		in.ProjectID = &projectID
 	}
 	requirements, _ := json.Marshal(in.Requirements)
 	correlation := in.CorrelationID
@@ -7870,15 +11433,28 @@ func (s *Service) CreateTask(ctx context.Context, tenant string, principal auth.
 	}
 	cmd, assignTiming, assignErr := s.assignTimed(ctx, created, principal.APIKeyID, requestID)
 	timing.add(assignTiming)
-	if assignErr != nil && !errors.Is(assignErr, ErrNoEligibleDevice) && !errors.Is(assignErr, repository.ErrConflict) {
-		return CreateResult{Task: created}, assignErr
-	}
 	created, _ = s.store.GetTask(ctx, tenant, v.TaskID)
 	if assignErr == nil {
 		s.metrics.CommandsCreated.Add(1)
-		return CreateResult{Task: created, Command: &cmd}, nil
+		return CreateResult{Task: created, Command: &cmd, Scheduling: &SchedulingOutcome{Status: "ASSIGNED"}}, nil
 	}
-	return CreateResult{Task: created}, nil
+	reason := SchedulingReason(assignErr)
+	_ = s.store.DeferPendingTask(ctx, tenant, v.TaskID, reason)
+	created, _ = s.store.GetTask(ctx, tenant, v.TaskID)
+	return CreateResult{Task: created, Scheduling: &SchedulingOutcome{Status: "DEFERRED", Reason: reason}}, nil
+}
+
+func SchedulingReason(err error) string {
+	switch {
+	case errors.Is(err, ErrNoEligibleDevice):
+		return "NO_ELIGIBLE_DEVICE"
+	case errors.Is(err, repository.ErrConflict), errors.Is(err, repository.ErrInvalidTransition):
+		return "ASSIGNMENT_CONFLICT"
+	case errors.Is(err, extension.ErrPlanningRequired), errors.Is(err, extension.ErrNoTaskPlanner):
+		return "PLANNER_UNAVAILABLE"
+	default:
+		return "DEPENDENCY_UNAVAILABLE"
+	}
 }
 
 func (s *Service) Assign(ctx context.Context, v taskcore.Task, actor, requestID string) (command.Record, error) {
@@ -7928,64 +11504,73 @@ func (s *Service) assignTimed(ctx context.Context, v taskcore.Task, actor, reque
 			proposals = append(proposals, extension.Candidate{DeviceID: candidate.DeviceID})
 		}
 	}
-	// Candidate evaluation is deliberately bounded. Providers may rank a
-	// domain-specific subset and Core appends deterministic eligible fallbacks,
-	// but a single task must not fan out Redis reads across an entire tenant.
-	if request.Limit > 0 && len(proposals) > request.Limit {
-		proposals = proposals[:request.Limit]
-	}
 	type candidateState struct {
 		twin, connection *redis.MapStringStringCmd
 	}
-	states := make(map[string]candidateState, len(eligible))
-	pipe := s.redis.Pipeline()
-	for _, proposal := range proposals {
-		if _, allowed := eligible[proposal.DeviceID]; !allowed {
-			continue
-		}
-		if _, exists := states[proposal.DeviceID]; exists {
-			continue
-		}
-		states[proposal.DeviceID] = candidateState{
-			twin:       pipe.HGetAll(ctx, "polaris:twin:"+v.TenantID+":"+proposal.DeviceID),
-			connection: pipe.HGetAll(ctx, "polaris:connection:"+v.TenantID+":"+proposal.DeviceID),
-		}
+	// Redis-dependent eligibility is evaluated in bounded pages. A page with no
+	// usable device is not mistaken for exhaustion of the authoritative set.
+	const candidateSearchBudget = 500
+	pageSize := request.Limit
+	if pageSize < 1 {
+		pageSize = 50
 	}
-	if _, pipeErr := pipe.Exec(ctx); pipeErr != nil && !errors.Is(pipeErr, redis.Nil) {
-		timing.RoutingDurationUS += candidateTiming.RoutingDuration.Microseconds()
-		timing.CandidateSelectionDurationUS += (time.Since(selectionStarted) - candidateTiming.RoutingDuration).Microseconds()
-		return command.Record{}, timing, pipeErr
-	}
-	ranked := make([]rankedCandidate, 0, len(proposals))
-	for order, proposal := range proposals {
-		candidate, allowed := eligible[proposal.DeviceID]
-		if !allowed {
-			continue
-		}
-		loaded := states[candidate.DeviceID]
-		state, stateErr := loaded.twin.Result()
-		connection, connectionErr := loaded.connection.Result()
-		if stateErr != nil || connectionErr != nil || (state["connectivity_status"] != "ONLINE" && !activeConnectionState(connection)) {
-			continue
-		}
-		var reported struct {
-			Lat           float64 `json:"lat"`
-			Lon           float64 `json:"lon"`
-			EnergyPercent int32   `json:"energy_percent"`
-		}
-		hasReported := json.Unmarshal([]byte(state["reported_state"]), &reported) == nil
-		_, _, hasSpatialTarget := targetCoordinates(v.Target)
-		if (!hasReported && (requirements.MinimumBattery > 0 || hasSpatialTarget)) || (hasReported && reported.EnergyPercent < requirements.MinimumBattery) {
-			continue
-		}
-		distance := 0.0
-		if targetLat, targetLon, ok := targetCoordinates(v.Target); ok {
-			distance = haversineMeters(reported.Lat, reported.Lon, targetLat, targetLon)
-			if requirements.MaximumDistanceM > 0 && distance > requirements.MaximumDistanceM {
+	searchLimit := min(len(proposals), candidateSearchBudget)
+	ranked := make([]rankedCandidate, 0, min(pageSize, searchLimit))
+	for pageStart := 0; pageStart < searchLimit; pageStart += pageSize {
+		pageEnd := min(pageStart+pageSize, searchLimit)
+		page := proposals[pageStart:pageEnd]
+		states := make(map[string]candidateState, len(page))
+		pipe := s.redis.Pipeline()
+		for _, proposal := range page {
+			if _, allowed := eligible[proposal.DeviceID]; !allowed {
 				continue
 			}
+			if _, exists := states[proposal.DeviceID]; exists {
+				continue
+			}
+			states[proposal.DeviceID] = candidateState{
+				twin:       pipe.HGetAll(ctx, "polaris:twin:"+v.TenantID+":"+proposal.DeviceID),
+				connection: pipe.HGetAll(ctx, "polaris:connection:"+v.TenantID+":"+proposal.DeviceID),
+			}
 		}
-		ranked = append(ranked, rankedCandidate{id: candidate.DeviceID, distance: distance, battery: reported.EnergyPercent, domainScore: proposal.DomainScore, proposalOrder: order, twin: twinFromState(v.TenantID, candidate.DeviceID, state, connection)})
+		if _, pipeErr := pipe.Exec(ctx); pipeErr != nil && !errors.Is(pipeErr, redis.Nil) {
+			timing.RoutingDurationUS += candidateTiming.RoutingDuration.Microseconds()
+			timing.CandidateSelectionDurationUS += (time.Since(selectionStarted) - candidateTiming.RoutingDuration).Microseconds()
+			return command.Record{}, timing, pipeErr
+		}
+		for pageOffset, proposal := range page {
+			candidate, allowed := eligible[proposal.DeviceID]
+			if !allowed {
+				continue
+			}
+			loaded := states[candidate.DeviceID]
+			state, stateErr := loaded.twin.Result()
+			connection, connectionErr := loaded.connection.Result()
+			if stateErr != nil || connectionErr != nil || (state["connectivity_status"] != "ONLINE" && !activeConnectionState(connection)) {
+				continue
+			}
+			var reported struct {
+				Lat           float64 `json:"lat"`
+				Lon           float64 `json:"lon"`
+				EnergyPercent int32   `json:"energy_percent"`
+			}
+			hasReported := json.Unmarshal([]byte(state["reported_state"]), &reported) == nil
+			_, _, hasSpatialTarget := targetCoordinates(v.Target)
+			if (!hasReported && (requirements.MinimumBattery > 0 || hasSpatialTarget)) || (hasReported && reported.EnergyPercent < requirements.MinimumBattery) {
+				continue
+			}
+			distance := 0.0
+			if targetLat, targetLon, ok := targetCoordinates(v.Target); ok {
+				distance = haversineMeters(reported.Lat, reported.Lon, targetLat, targetLon)
+				if requirements.MaximumDistanceM > 0 && distance > requirements.MaximumDistanceM {
+					continue
+				}
+			}
+			ranked = append(ranked, rankedCandidate{id: candidate.DeviceID, distance: distance, battery: reported.EnergyPercent, domainScore: proposal.DomainScore, proposalOrder: pageStart + pageOffset, twin: twinFromState(v.TenantID, candidate.DeviceID, state, connection)})
+		}
+		if len(ranked) >= 8 {
+			break
+		}
 	}
 	sort.Slice(ranked, func(i, j int) bool {
 		if domainRanked {
@@ -8250,6 +11835,91 @@ func TestDomainProviderCannotDropCoreEligibleCandidates(t *testing.T) {
 
 ---
 
+## internal\application\orchestration\task_create_outcome_integration_test.go
+
+```
+package orchestration
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/Akashpg-M/polaris/backend/internal/core/extension"
+	taskcore "github.com/Akashpg-M/polaris/backend/internal/core/task"
+)
+
+type failingCandidateProvider struct{ err error }
+
+func (p failingCandidateProvider) Name() string                             { return "failure" }
+func (p failingCandidateProvider) Supports(extension.CandidateRequest) bool { return true }
+func (p failingCandidateProvider) Candidates(context.Context, extension.CandidateRequest) ([]extension.Candidate, error) {
+	return nil, p.err
+}
+
+func TestDurableTaskReturnsDeferredWhenCandidateProviderFails(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	store, err := repository.NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	tenant, actor := "b008-"+auth.NewID(), auth.NewID()
+	defer func() {
+		store.DB.ExecContext(ctx, `DELETE FROM outbox_events WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM audit_events WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM tasks WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM device_capabilities WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM devices WHERE tenant_id=$1`, tenant)
+		store.DB.ExecContext(ctx, `DELETE FROM operator_api_keys WHERE api_key_id=$1`, actor)
+		store.DB.ExecContext(ctx, `DELETE FROM tenants WHERE tenant_id=$1`, tenant)
+	}()
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO tenants(tenant_id,display_name,status) VALUES($1,$1,'ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO operator_api_keys(api_key_id,name,token_prefix,token_hash,role,status) VALUES($1,'test',$2,$3,'PLATFORM_ADMIN','ACTIVE')`, actor, "b008"+actor[:8], auth.Hash("unused")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO devices(tenant_id,device_id,device_type_id,display_name,lifecycle_status) VALUES($1,'device','connected_vehicle','device','ACTIVE')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.DB.ExecContext(ctx, `INSERT INTO device_capabilities(tenant_id,device_id,capability_id) VALUES($1,'device','capture_image')`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	extensions := extension.NewRegistry()
+	extensions.RegisterCandidateProvider(failingCandidateProvider{err: errors.New("provider unavailable")})
+	extensions.RegisterTaskPlanner(extension.DefaultTaskPlanner{})
+	service := NewServiceWithRegistry(store, nil, 3, NewMetrics(), extensions)
+	result, err := service.CreateTask(ctx, tenant, auth.OperatorPrincipal{APIKeyID: actor, Role: auth.PlatformAdmin}, "request", CreateTaskInput{TaskType: "CAPTURE_IMAGE", Priority: "NORMAL", Target: json.RawMessage(`{}`), ExpiresAt: time.Now().Add(time.Minute), Requirements: taskcore.Requirements{}})
+	if err != nil || result.Task.TaskID == "" || result.Task.Status != string(taskcore.Pending) || result.Scheduling == nil || result.Scheduling.Status != "DEFERRED" {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	var count int
+	if err = store.DB.GetContext(ctx, &count, `SELECT COUNT(*) FROM tasks WHERE tenant_id=$1`, tenant); err != nil || count != 1 {
+		t.Fatalf("task count=%d err=%v", count, err)
+	}
+}
+
+func TestPolarisPlanningRejectsInvalidTargetBeforePersistence(t *testing.T) {
+	service := &Service{}
+	_, err := service.CreateTask(context.Background(), "tenant", auth.OperatorPrincipal{}, "request", CreateTaskInput{TaskType: "NAVIGATE", Priority: "NORMAL", Target: json.RawMessage(`{"lat":91,"lon":0}`), ExpiresAt: time.Now().Add(time.Minute), Requirements: taskcore.Requirements{PlanningMode: taskcore.PlanningPolarisRequired}})
+	if !errors.Is(err, ErrInvalidTask) {
+		t.Fatalf("invalid target error=%v", err)
+	}
+}
+```
+
+---
+
 ## internal\application\orchestrator\predictive_strategy.go
 
 ```
@@ -8265,7 +11935,7 @@ import (
 	"github.com/jmoiron/sqlx"
 )
 
-// PredictiveZoneStrategy uses historical spatial clustering to predict demand
+// PredictiveZoneStrategy uses a bounded historical density heuristic to suggest demand zones.
 type PredictiveZoneStrategy struct {
 	db *sqlx.DB
 }
@@ -8284,7 +11954,7 @@ func NewPredictiveZoneStrategy(postgresURL string) (*PredictiveZoneStrategy, err
 
 func (s *PredictiveZoneStrategy) Close() error { return s.db.Close() }
 
-func (s *PredictiveZoneStrategy) GetTargetZones(ctx context.Context) []Zone {
+func (s *PredictiveZoneStrategy) GetTargetZones(ctx context.Context, tenantID string) ([]Zone, error) {
 	// ML Clustering via SQL:
 	// We divide the map into a grid by rounding Lat/Lon to 2 decimal places (~1.1km accuracy).
 	// We count how many pings happened in each grid over the last hour.
@@ -8296,16 +11966,17 @@ func (s *PredictiveZoneStrategy) GetTargetZones(ctx context.Context) []Zone {
 			ROUND(lon::numeric, 2) AS cluster_lon,
 			COUNT(*) as ping_count
 		FROM telemetry_history
-		WHERE recorded_at >= NOW() - INTERVAL '1 hour'
+		WHERE tenant_id = $1
+		  AND recorded_at >= NOW() - INTERVAL '1 hour'
 		GROUP BY cluster_lat, cluster_lon
 		ORDER BY ping_count DESC
 		LIMIT 3; -- Pick the top 3 highest-density hotspots
 	`
 
-	rows, err := s.db.QueryxContext(ctx, query)
+	rows, err := s.db.QueryxContext(ctx, query, tenantID)
 	if err != nil {
-		slog.Error("Failed to run predictive clustering", "error", err)
-		return []Zone{} // Fallback to empty if DB is busy
+		slog.Error("predictive density query failed", "tenant_id", tenantID, "error", err)
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -8323,16 +11994,66 @@ func (s *PredictiveZoneStrategy) GetTargetZones(ctx context.Context) []Zone {
 				RadiusKm:       2.0, // Create a 2km radius catch-zone
 				RequiredAssets: 5,   // Require 5 drones to pre-position here
 				TargetClass:    pb.NodeType_NODE_TYPE_DRONE,
-				TenantID:       "alpha_logistics",
+				TenantID:       tenantID,
 			})
 			hubIndex++
 		}
 	}
 
 	if len(zones) > 0 {
-		slog.Info("Predictive ML Engine updated hotspots", "clusters_found", len(zones))
+		slog.Info("predictive density zones updated", "tenant_id", tenantID, "clusters_found", len(zones))
 	}
-	return zones
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return zones, nil
+}
+```
+
+---
+
+## internal\application\orchestrator\predictive_strategy_integration_test.go
+
+```
+package orchestrator
+
+import (
+	"context"
+	"os"
+	"testing"
+
+	"github.com/jmoiron/sqlx"
+	_ "github.com/lib/pq"
+)
+
+func TestPredictiveZonesAreTenantIsolated(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL is not configured")
+	}
+	db, err := sqlx.Connect("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	ids := []string{"b001-a", "b001-b"}
+	defer db.ExecContext(ctx, `DELETE FROM telemetry_history WHERE event_id IN($1,$2)`, ids[0], ids[1])
+	for i, tenant := range []string{"tenant-a", "tenant-b"} {
+		_, err = db.ExecContext(ctx, `INSERT INTO telemetry_history(tenant_id,device_id,device_boot_id,sequence_number,event_id,asset_type,status,lat,lon,recorded_at,observed_at,ingested_at,schema_version,correlation_id) VALUES($1,$2,'boot',1,$3,1,1,$4,$5,NOW(),NOW(),NOW(),1,$3)`, tenant, "device-"+tenant, ids[i], 10+float64(i*20), 20+float64(i*20))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	strategy, err := NewPredictiveZoneStrategy(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer strategy.Close()
+	zones, err := strategy.GetTargetZones(ctx, "tenant-a")
+	if err != nil || len(zones) != 1 || zones[0].TenantID != "tenant-a" || zones[0].Lat != 10 {
+		t.Fatalf("tenant-a zones=%+v err=%v", zones, err)
+	}
 }
 ```
 
@@ -8409,6 +12130,8 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math/rand/v2"
+	"sync"
 	"time"
 
 	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
@@ -8422,14 +12145,49 @@ const (
 	CommandTopic       = "device.command.v1"
 	CommandAckTopic    = "device.command.ack.v1"
 	CommandResultTopic = "device.command.result.v1"
+	CommandDLQTopic    = "device.command.dead-letter.v1"
 )
 
 type Relay struct {
-	store    *repository.RegistryStore
-	writer   *kafka.Writer
-	batch    int
-	interval time.Duration
-	done     chan struct{}
+	store                    *repository.RegistryStore
+	writer                   *kafka.Writer
+	batch                    int
+	interval                 time.Duration
+	done                     chan struct{}
+	mu                       sync.RWMutex
+	running                  bool
+	lastSuccess, lastFailure time.Time
+}
+
+type RelayStatus struct {
+	Running     bool       `json:"running"`
+	LastSuccess *time.Time `json:"last_success,omitempty"`
+	LastFailure *time.Time `json:"last_failure,omitempty"`
+}
+
+func (r *Relay) Status() RelayStatus {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	v := RelayStatus{Running: r.running}
+	if !r.lastSuccess.IsZero() {
+		t := r.lastSuccess
+		v.LastSuccess = &t
+	}
+	if !r.lastFailure.IsZero() {
+		t := r.lastFailure
+		v.LastFailure = &t
+	}
+	return v
+}
+func (r *Relay) setRunning(v bool) { r.mu.Lock(); r.running = v; r.mu.Unlock() }
+func (r *Relay) record(success bool) {
+	r.mu.Lock()
+	if success {
+		r.lastSuccess = time.Now().UTC()
+	} else {
+		r.lastFailure = time.Now().UTC()
+	}
+	r.mu.Unlock()
 }
 
 func New(store *repository.RegistryStore, broker string, batch int, interval time.Duration) *Relay {
@@ -8439,6 +12197,8 @@ func New(store *repository.RegistryStore, broker string, batch int, interval tim
 	return &Relay{store: store, writer: &kafka.Writer{Addr: kafka.TCP(broker), Balancer: &kafka.Hash{}}, batch: batch, interval: interval, done: make(chan struct{})}
 }
 func (r *Relay) Start(ctx context.Context) {
+	r.setRunning(true)
+	defer r.setRunning(false)
 	defer close(r.done)
 	defer r.writer.Close()
 	ticker := time.NewTicker(r.interval)
@@ -8484,13 +12244,17 @@ func (r *Relay) flush(ctx context.Context) {
 		// Kafka may have accepted a subset. Replay the complete batch: every
 		// downstream consumer is idempotent and this preserves at-least-once.
 		for _, e := range events {
-			_ = r.store.MarkOutboxFailed(ctx, e.OutboxID, err.Error())
+			base := time.Second << min(e.AttemptCount, 6)
+			delay := base + time.Duration(rand.Int64N(int64(max(base/4, time.Millisecond))))
+			_ = r.store.MarkOutboxFailed(ctx, e.OutboxID, err.Error(), delay)
 		}
+		r.record(false)
 		return
 	}
 	if err = r.store.MarkOutboxPublishedBatch(ctx, ids); err != nil {
 		slog.Error("outbox batch publish marker failed; events will replay", "events", len(ids), "error", err)
 	}
+	r.record(true)
 }
 
 func route(e repository.OutboxEvent) (string, string, []byte) {
@@ -8564,6 +12328,9 @@ func (w *Worker) Start(ctx context.Context) {
 }
 
 func (w *Worker) run(ctx context.Context) {
+	if err := w.store.RenotifyDueCommands(ctx, 100); err != nil {
+		slog.Error("due command notification recovery failed", "error", err)
+	}
 	if err := w.store.ReconcileCommands(ctx, w.ackTimeout); err != nil {
 		slog.Error("command reconciliation failed", "error", err)
 	}
@@ -8580,6 +12347,11 @@ func (w *Worker) run(ctx context.Context) {
 	}
 	for _, v := range pending {
 		_, err = w.service.Assign(ctx, v, "reconciler", "")
+		if err != nil {
+			if deferErr := w.store.DeferPendingTask(ctx, v.TenantID, v.TaskID, orchestration.SchedulingReason(err)); deferErr != nil {
+				slog.Error("pending task deferral failed", "task_id", v.TaskID, "error", deferErr)
+			}
+		}
 		if err != nil && !errors.Is(err, orchestration.ErrNoEligibleDevice) && !errors.Is(err, repository.ErrConflict) && !errors.Is(err, repository.ErrInvalidTransition) {
 			slog.Error("pending task assignment failed", "task_id", v.TaskID, "error", err)
 		}
@@ -8683,6 +12455,8 @@ func (e *Engine) BatchUpdate(payloads []*pb.SpatialObject) {
 // the freshness authority and Mobility owns indexed candidate discovery. This
 // bounded linear scan deliberately avoids retaining the former non-subdividing
 // "QuadTree" as a second production spatial authority.
+
+
 func (e *Engine) FindNearest(tenantID string, lat, lon, radiusKm float64, reqType pb.NodeType) []MatchResult {
 	var results []MatchResult
 	for _, shard := range e.shards {
@@ -8863,17 +12637,18 @@ func (a *KafkaPostgresArchiver) archive(ctx context.Context, e *events.Telemetry
 		INSERT INTO telemetry_history
 		(event_id, tenant_id, device_id, device_boot_id, sequence_number, asset_type,
 		 lat, lon, geom, status, velocity_mps, heading_deg, battery, observed_at,
-		 ingested_at, schema_version, correlation_id, recorded_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,ST_SetSRID(ST_MakePoint($8,$7),4326),$9,$10,$11,$12,$13::timestamptz,$14::timestamptz,$15,$16,($13::timestamptz AT TIME ZONE 'UTC'))
+		 ingested_at, schema_version, correlation_id, recorded_at, boot_started_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,ST_SetSRID(ST_MakePoint($8,$7),4326),$9,$10,$11,$12,$13::timestamptz,$14::timestamptz,$15,$16,($13::timestamptz AT TIME ZONE 'UTC'),$17::timestamptz)
 		ON CONFLICT DO NOTHING`,
 		e.EventID, e.TenantID, e.DeviceID, e.DeviceBootID, e.SequenceNumber, int(p.Type),
 		p.Lat, p.Lon, int(p.Status), p.VelocityMps, p.HeadingDeg, p.EnergyPercent,
-		time.UnixMilli(e.ObservedAt), time.UnixMilli(e.IngestedAt), e.SchemaVersion, e.CorrelationID)
+		time.UnixMilli(e.ObservedAt), time.UnixMilli(e.IngestedAt), e.SchemaVersion, e.CorrelationID, time.UnixMilli(e.BootStartedAt))
 	return err
 }
 
-func (a *KafkaPostgresArchiver) sendToDLQ(ctx context.Context, msg kafka.Message, reason string) error {
+func (a *KafkaPostgresArchiver) sendToDLQ(ctx context.Context, msg kafka.Message, code, reason string) error {
 	return a.writer.WriteMessages(ctx, kafka.Message{Key: msg.Key, Value: msg.Value, Headers: []kafka.Header{
+		{Key: "failure_category", Value: []byte("PERMANENT_EVENT_FAILURE")}, {Key: "error_code", Value: []byte(code)},
 		{Key: "error_reason", Value: []byte(reason)}, {Key: "source_topic", Value: []byte(msg.Topic)},
 		{Key: "source_partition", Value: []byte(fmt.Sprint(msg.Partition))}, {Key: "source_offset", Value: []byte(fmt.Sprint(msg.Offset))},
 		{Key: "failed_at", Value: []byte(time.Now().UTC().Format(time.RFC3339Nano))},
@@ -8883,33 +12658,22 @@ func (a *KafkaPostgresArchiver) sendToDLQ(ctx context.Context, msg kafka.Message
 func (a *KafkaPostgresArchiver) process(ctx context.Context, msg kafka.Message) bool {
 	e, err := events.Unmarshal(msg.Value)
 	if err != nil {
-		if dlqErr := a.sendToDLQ(ctx, msg, err.Error()); dlqErr != nil {
+		if dlqErr := a.sendToDLQ(ctx, msg, telemetryFailureCode(err), err.Error()); dlqErr != nil {
 			slog.Error("archive poison event DLQ failed", "error", dlqErr)
 			return false
 		}
 		return true
 	}
-	var lastErr error
-	for attempt := 1; attempt <= a.maxRetries; attempt++ {
+	for attempt := 1; ; attempt++ {
 		if err := a.archive(ctx, e); err == nil {
 			return true
 		} else {
-			lastErr = err
+			slog.Warn("transient PostgreSQL archive failure", "event_id", e.EventID, "attempt", attempt, "error", err)
 		}
-		slog.Warn("transient PostgreSQL archive failure", "event_id", e.EventID, "attempt", attempt, "error", lastErr)
-		if attempt < a.maxRetries {
-			select {
-			case <-time.After(time.Duration(attempt*50) * time.Millisecond):
-			case <-ctx.Done():
-				return false
-			}
+		if !waitForProcessingRetry(ctx, attempt, a.maxRetries) {
+			return false
 		}
 	}
-	if err := a.sendToDLQ(ctx, msg, "retry_exhausted: "+lastErr.Error()); err != nil {
-		slog.Error("archive retry-exhausted DLQ failed", "error", err)
-		return false
-	}
-	return true
 }
 
 func (a *KafkaPostgresArchiver) Start(ctx context.Context) {
@@ -9028,9 +12792,13 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -9066,7 +12834,9 @@ type latestProjector interface {
 }
 
 type KafkaConsumer struct {
+	readerMu      sync.RWMutex
 	reader        telemetryReader
+	readerFactory func() telemetryReader
 	dlq           telemetryWriter
 	brokerURL     string
 	engine        stateApplier
@@ -9076,13 +12846,27 @@ type KafkaConsumer struct {
 	maxRetries    int
 	done          chan struct{}
 	lastProgress  atomic.Int64
+	fetchMu       sync.RWMutex
+	fetchState    ConsumerFetchState
+}
+
+type ConsumerFetchState struct {
+	Running        bool      `json:"running"`
+	Connected      bool      `json:"connected"`
+	LastSuccess    time.Time `json:"last_success,omitempty"`
+	LastError      string    `json:"last_error,omitempty"`
+	ReconnectCount uint64    `json:"reconnect_count"`
 }
 
 func NewKafkaConsumer(brokerURL string, engine stateApplier, redisClient *redis.Client) *KafkaConsumer {
+	readerFactory := func() telemetryReader {
+		return kafka.NewReader(kafka.ReaderConfig{Brokers: []string{brokerURL}, Topic: KafkaTelemetryTopic, GroupID: "polaris_engine_group", CommitInterval: 0})
+	}
 	c := &KafkaConsumer{
-		reader:    kafka.NewReader(kafka.ReaderConfig{Brokers: []string{brokerURL}, Topic: KafkaTelemetryTopic, GroupID: "polaris_engine_group", CommitInterval: 0}),
-		dlq:       &kafka.Writer{Addr: kafka.TCP(brokerURL), Topic: DeadLetterTopic, Balancer: &kafka.Hash{}},
-		brokerURL: brokerURL, engine: engine, projector: NewRedisProjector(redisClient),
+		reader:        readerFactory(),
+		readerFactory: readerFactory,
+		dlq:           &kafka.Writer{Addr: kafka.TCP(brokerURL), Topic: DeadLetterTopic, Balancer: &kafka.Hash{}},
+		brokerURL:     brokerURL, engine: engine, projector: NewRedisProjector(redisClient),
 		batchSize: 1000, flushInterval: 150 * time.Millisecond, maxRetries: 5, done: make(chan struct{}),
 	}
 	c.lastProgress.Store(time.Now().UnixMilli())
@@ -9093,8 +12877,9 @@ func partitionID(message kafka.Message) string {
 	return fmt.Sprintf("%s:%d", message.Topic, message.Partition)
 }
 
-func (c *KafkaConsumer) sendToDLQ(ctx context.Context, msg kafka.Message, reason string) error {
+func (c *KafkaConsumer) sendToDLQ(ctx context.Context, msg kafka.Message, code, reason string) error {
 	return c.dlq.WriteMessages(ctx, kafka.Message{Key: msg.Key, Value: msg.Value, Headers: []kafka.Header{
+		{Key: "failure_category", Value: []byte("PERMANENT_EVENT_FAILURE")}, {Key: "error_code", Value: []byte(code)},
 		{Key: "error_reason", Value: []byte(reason)}, {Key: "source_topic", Value: []byte(msg.Topic)},
 		{Key: "source_partition", Value: []byte(fmt.Sprint(msg.Partition))}, {Key: "source_offset", Value: []byte(fmt.Sprint(msg.Offset))},
 		{Key: "failed_at", Value: []byte(time.Now().UTC().Format(time.RFC3339Nano))},
@@ -9104,15 +12889,15 @@ func (c *KafkaConsumer) sendToDLQ(ctx context.Context, msg kafka.Message, reason
 func (c *KafkaConsumer) process(ctx context.Context, item pendingTelemetry) bool {
 	envelope, err := events.Unmarshal(item.message.Value)
 	if err != nil {
-		if dlqErr := c.sendToDLQ(ctx, item.message, err.Error()); dlqErr != nil {
+		if dlqErr := c.sendToDLQ(ctx, item.message, telemetryFailureCode(err), err.Error()); dlqErr != nil {
 			slog.Error("permanent telemetry failure could not reach DLQ", "partition", item.message.Partition, "offset", item.message.Offset, "error", dlqErr)
 			return false
 		}
 		slog.Warn("permanent telemetry failure sent to DLQ", "partition", item.message.Partition, "offset", item.message.Offset, "error", err)
 		return true
 	}
-	var lastErr error
-	for attempt := 1; attempt <= c.maxRetries; attempt++ {
+
+	for attempt := 1; ; attempt++ {
 		redisClass, projectionErr := c.projector.Apply(ctx, envelope)
 		if projectionErr == nil {
 			memoryClass := spatial.Classification("NOT_APPLIED")
@@ -9126,21 +12911,39 @@ func (c *KafkaConsumer) process(ctx context.Context, item pendingTelemetry) bool
 			slog.Debug("telemetry state classified", "event_id", envelope.EventID, "spatial", memoryClass, "redis", redisClass)
 			return true
 		}
-		lastErr = projectionErr
 		slog.Warn("transient Redis projection failure", "event_id", envelope.EventID, "attempt", attempt, "error", projectionErr)
-		if attempt < c.maxRetries {
-			select {
-			case <-time.After(time.Duration(attempt*50) * time.Millisecond):
-			case <-ctx.Done():
-				return false
-			}
+		if !waitForProcessingRetry(ctx, attempt, c.maxRetries) {
+			return false
 		}
 	}
-	if err := c.sendToDLQ(ctx, item.message, "retry_exhausted: "+lastErr.Error()); err != nil {
-		slog.Error("retry-exhausted telemetry could not reach DLQ", "offset", item.message.Offset, "error", err)
+}
+
+func telemetryFailureCode(err error) string {
+	if strings.Contains(err.Error(), "unsupported schema_version") {
+		return "UNSUPPORTED_SCHEMA"
+	}
+	if strings.Contains(err.Error(), "malformed envelope") {
+		return "MALFORMED_ENVELOPE"
+	}
+	return "INVALID_TELEMETRY_ENVELOPE"
+}
+
+func waitForProcessingRetry(ctx context.Context, attempt, exponentLimit int) bool {
+	if exponentLimit < 1 {
+		exponentLimit = 5
+	}
+	exponent := min(attempt-1, exponentLimit-1)
+	base := 50 * time.Millisecond * time.Duration(1<<exponent)
+	base = min(base, 5*time.Second)
+	jitter := time.Duration(rand.Int63n(max(int64(base/2), 1)))
+	timer := time.NewTimer(base + jitter)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
 		return false
 	}
-	return true
 }
 
 // flushPartition commits only the highest contiguous successfully processed offset.
@@ -9161,7 +12964,7 @@ func (c *KafkaConsumer) flushPartition(ctx context.Context, key string, batch *p
 		return false
 	}
 	highest := batch.items[succeeded-1].message
-	if err := c.reader.CommitMessages(ctx, highest); err != nil {
+	if err := c.currentReader().CommitMessages(ctx, highest); err != nil {
 		slog.Error("Kafka commit failed; successful effects will replay", "partition", key, "offset", highest.Offset, "error", err)
 		return false
 	}
@@ -9178,7 +12981,7 @@ func (c *KafkaConsumer) flushPartition(ctx context.Context, key string, batch *p
 
 func (c *KafkaConsumer) Start(ctx context.Context, workerID string) {
 	defer close(c.done)
-	defer c.reader.Close()
+	defer func() { _ = c.currentReader().Close() }()
 	defer c.dlq.Close()
 	slog.Info("Kafka partition-aware spatial consumer started", "worker_id", workerID, "batch_size", c.batchSize, "flush_interval", c.flushInterval)
 	ticker := time.NewTicker(5 * time.Millisecond)
@@ -9188,14 +12991,37 @@ func (c *KafkaConsumer) Start(ctx context.Context, workerID string) {
 	fetchErrors := make(chan error, 1)
 	go func() {
 		defer close(fetched)
+		c.setFetchRunning(true)
+		defer c.setFetchRunning(false)
+		// A running FetchMessage call is healthy even when the topic is idle.
+		// Explicit fetch errors set this false for the bounded retry window.
+		c.setFetchSuccess()
+		backoff := 100 * time.Millisecond
 		for {
-			message, err := c.reader.FetchMessage(ctx)
+			message, err := c.currentReader().FetchMessage(ctx)
 			if err != nil {
-				if ctx.Err() == nil {
-					fetchErrors <- err
+				if ctx.Err() != nil {
+					return
 				}
-				return
+				if isPermanentFetchError(err) {
+					c.setFetchFailure(err)
+					fetchErrors <- err
+					return
+				}
+				c.setFetchFailure(err)
+				slog.Warn("transient Kafka fetch failure; retrying", "error", err, "backoff", backoff)
+				if !waitForConsumerRetry(ctx, backoff) {
+					return
+				}
+				if c.readerFactory != nil {
+					c.replaceReader(c.readerFactory())
+				}
+				c.setFetchSuccess()
+				backoff = nextConsumerBackoff(backoff)
+				continue
 			}
+			c.setFetchSuccess()
+			backoff = 100 * time.Millisecond
 			select {
 			case fetched <- message:
 			case <-ctx.Done():
@@ -9269,8 +13095,82 @@ func (c *KafkaConsumer) Healthy() bool {
 	case <-c.done:
 		return false
 	default:
-		return time.Since(time.UnixMilli(c.lastProgress.Load())) < 2*time.Minute
+		state := c.FetchState()
+		return state.Running && state.Connected && time.Since(time.UnixMilli(c.lastProgress.Load())) < 2*time.Minute
 	}
+}
+
+func (c *KafkaConsumer) FetchState() ConsumerFetchState {
+	c.fetchMu.RLock()
+	defer c.fetchMu.RUnlock()
+	return c.fetchState
+}
+
+func (c *KafkaConsumer) currentReader() telemetryReader {
+	c.readerMu.RLock()
+	defer c.readerMu.RUnlock()
+	return c.reader
+}
+
+func (c *KafkaConsumer) replaceReader(next telemetryReader) {
+	c.readerMu.Lock()
+	previous := c.reader
+	c.reader = next
+	c.readerMu.Unlock()
+	if previous != nil {
+		_ = previous.Close()
+	}
+}
+
+func (c *KafkaConsumer) setFetchRunning(running bool) {
+	c.fetchMu.Lock()
+	c.fetchState.Running = running
+	if !running {
+		c.fetchState.Connected = false
+	}
+	c.fetchMu.Unlock()
+}
+
+func (c *KafkaConsumer) setFetchFailure(err error) {
+	c.fetchMu.Lock()
+	c.fetchState.Connected = false
+	c.fetchState.LastError = err.Error()
+	c.fetchState.ReconnectCount++
+	c.fetchMu.Unlock()
+}
+
+func (c *KafkaConsumer) setFetchSuccess() {
+	c.fetchMu.Lock()
+	c.fetchState.Connected = true
+	c.fetchState.LastError = ""
+	c.fetchState.LastSuccess = time.Now().UTC()
+	c.fetchMu.Unlock()
+}
+
+type permanentFetchError interface{ Permanent() bool }
+
+func isPermanentFetchError(err error) bool {
+	var permanent permanentFetchError
+	return errors.As(err, &permanent) && permanent.Permanent()
+}
+
+func waitForConsumerRetry(ctx context.Context, base time.Duration) bool {
+	jitter := time.Duration(rand.Int63n(max(int64(base/2), 1)))
+	timer := time.NewTimer(base + jitter)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func nextConsumerBackoff(current time.Duration) time.Duration {
+	if current >= 5*time.Second {
+		return 5 * time.Second
+	}
+	return min(current*2, 5*time.Second)
 }
 func (c *KafkaConsumer) Wait(ctx context.Context) error {
 	select {
@@ -9346,13 +13246,22 @@ func (f *fakeWriter) WriteMessages(_ context.Context, m ...kafka.Message) error 
 func (*fakeWriter) Close() error { return nil }
 
 type fakeReader struct {
-	mu        sync.Mutex
-	source    chan kafka.Message
-	commits   []kafka.Message
-	commitErr error
+	mu            sync.Mutex
+	source        chan kafka.Message
+	commits       []kafka.Message
+	commitErr     error
+	fetchFailures int
+	closed        bool
 }
 
 func (f *fakeReader) FetchMessage(ctx context.Context) (kafka.Message, error) {
+	f.mu.Lock()
+	if f.fetchFailures > 0 {
+		f.fetchFailures--
+		f.mu.Unlock()
+		return kafka.Message{}, errors.New("transient broker failure")
+	}
+	f.mu.Unlock()
 	select {
 	case m := <-f.source:
 		return m, nil
@@ -9369,7 +13278,12 @@ func (f *fakeReader) CommitMessages(_ context.Context, m ...kafka.Message) error
 	f.commits = append(f.commits, m...)
 	return nil
 }
-func (*fakeReader) Close() error { return nil }
+func (f *fakeReader) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
+}
 
 func streamEnvelope(device string, sequence uint64) *events.TelemetryEnvelope {
 	now := time.Now().UTC()
@@ -9397,6 +13311,73 @@ func TestRedisFailureDoesNotAdvanceSpatialState(t *testing.T) {
 	}
 	if state.calls != 1 {
 		t.Fatalf("spatial applied %d times before/after Redis recovery; want once", state.calls)
+	}
+}
+
+func TestTransientProjectionOutageRecoversAndCommitsOriginalOffset(t *testing.T) {
+	reader := &fakeReader{source: make(chan kafka.Message, 1)}
+	reader.source <- kafkaEnvelope(t, 2, 77, "device-projection-recovery")
+	projection := &fakeProjection{failures: 4, classification: spatial.Accepted}
+	state := &fakeState{}
+	writer := &fakeWriter{}
+	c := &KafkaConsumer{reader: reader, dlq: writer, engine: state, projector: projection, batchSize: 1, flushInterval: time.Hour, maxRetries: 2, done: make(chan struct{})}
+	c.lastProgress.Store(time.Now().UnixMilli())
+	ctx, cancel := context.WithCancel(context.Background())
+	go c.Start(ctx, "projection-recovery")
+	waitForCommits(t, reader, 1)
+	reader.mu.Lock()
+	committed := reader.commits[0]
+	reader.mu.Unlock()
+	if committed.Partition != 2 || committed.Offset != 77 {
+		t.Fatalf("committed partition=%d offset=%d", committed.Partition, committed.Offset)
+	}
+	if state.calls != 1 || len(writer.messages) != 0 {
+		t.Fatalf("state calls=%d DLQ messages=%d", state.calls, len(writer.messages))
+	}
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := c.Wait(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProlongedTransientFailureCancelsWithoutDLQOrCommit(t *testing.T) {
+	reader := &fakeReader{}
+	writer := &fakeWriter{}
+	projection := &fakeProjection{failures: 1_000_000}
+	batch := &partitionBatch{firstQueued: time.Now(), items: []pendingTelemetry{
+		{message: kafkaEnvelope(t, 0, 10, "device-blocked")},
+		{message: kafkaEnvelope(t, 0, 11, "device-behind-blocked")},
+	}}
+	c := &KafkaConsumer{reader: reader, dlq: writer, engine: &fakeState{}, projector: projection, maxRetries: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() { done <- c.flushPartition(ctx, "telemetry.ingress:0", batch) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		projection.mu.Lock()
+		calls := projection.calls
+		projection.mu.Unlock()
+		if calls >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case successful := <-done:
+		if successful {
+			t.Fatal("cancelled transient failure reported successful flush")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("processing retry ignored cancellation")
+	}
+	reader.mu.Lock()
+	commitCount := len(reader.commits)
+	reader.mu.Unlock()
+	if commitCount != 0 || len(writer.messages) != 0 || len(batch.items) != 2 {
+		t.Fatalf("commits=%d DLQ=%d pending=%d", commitCount, len(writer.messages), len(batch.items))
 	}
 }
 
@@ -9455,6 +13436,314 @@ func TestGracefulShutdownFlushesPartitionsIndependently(t *testing.T) {
 	if !seen[0] || !seen[2] {
 		t.Fatalf("partition commits not independent: %#v", seen)
 	}
+}
+
+func TestTransientFetchFailuresRecoverWithoutSkippingMessage(t *testing.T) {
+	reader := &fakeReader{source: make(chan kafka.Message, 1), fetchFailures: 2}
+	reader.source <- kafkaEnvelope(t, 1, 42, "device-recovered")
+	c := &KafkaConsumer{reader: reader, dlq: &fakeWriter{}, engine: &fakeState{}, projector: &fakeProjection{classification: spatial.Accepted}, batchSize: 1, flushInterval: time.Hour, maxRetries: 1, done: make(chan struct{})}
+	c.lastProgress.Store(time.Now().UnixMilli())
+	ctx, cancel := context.WithCancel(context.Background())
+	go c.Start(ctx, "recovery-test")
+	waitForCommits(t, reader, 1)
+	state := c.FetchState()
+	if !state.Running || !state.Connected || state.ReconnectCount != 2 {
+		t.Fatalf("unexpected fetch recovery state: %+v", state)
+	}
+	reader.mu.Lock()
+	committed := reader.commits[0]
+	reader.mu.Unlock()
+	if committed.Partition != 1 || committed.Offset != 42 {
+		t.Fatalf("wrong committed message: partition=%d offset=%d", committed.Partition, committed.Offset)
+	}
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := c.Wait(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFetchRecoveryRecreatesReaderAndCancellationStopsBackoff(t *testing.T) {
+	failed := &fakeReader{source: make(chan kafka.Message), fetchFailures: 1}
+	recovered := &fakeReader{source: make(chan kafka.Message, 1)}
+	recovered.source <- kafkaEnvelope(t, 2, 9, "device-new-reader")
+	c := &KafkaConsumer{reader: failed, readerFactory: func() telemetryReader { return recovered }, dlq: &fakeWriter{}, engine: &fakeState{}, projector: &fakeProjection{classification: spatial.Accepted}, batchSize: 1, flushInterval: time.Hour, maxRetries: 1, done: make(chan struct{})}
+	c.lastProgress.Store(time.Now().UnixMilli())
+	ctx, cancel := context.WithCancel(context.Background())
+	go c.Start(ctx, "reader-recreation-test")
+	waitForCommits(t, recovered, 1)
+	failed.mu.Lock()
+	oldClosed := failed.closed
+	failed.mu.Unlock()
+	if !oldClosed {
+		t.Fatal("failed reader was not closed during recreation")
+	}
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	defer waitCancel()
+	if err := c.Wait(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	backoffReader := &fakeReader{source: make(chan kafka.Message), fetchFailures: 100}
+	backoffConsumer := &KafkaConsumer{reader: backoffReader, dlq: &fakeWriter{}, engine: &fakeState{}, projector: &fakeProjection{}, batchSize: 1, flushInterval: time.Hour, maxRetries: 1, done: make(chan struct{})}
+	backoffConsumer.lastProgress.Store(time.Now().UnixMilli())
+	backoffCtx, stopBackoff := context.WithCancel(context.Background())
+	go backoffConsumer.Start(backoffCtx, "backoff-cancel-test")
+	deadline := time.Now().Add(time.Second)
+	for backoffConsumer.FetchState().ReconnectCount == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stopBackoff()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer stopCancel()
+	if err := backoffConsumer.Wait(stopCtx); err != nil {
+		t.Fatalf("cancellation did not interrupt fetch backoff: %v", err)
+	}
+}
+
+func waitForCommits(t *testing.T, reader *fakeReader, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		reader.mu.Lock()
+		got := len(reader.commits)
+		reader.mu.Unlock()
+		if got >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d commits", want)
+}
+```
+
+---
+
+## internal\application\stream\projection_rebuild.go
+
+```
+package stream
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	pb "github.com/Akashpg-M/polaris/backend/api/proto/v1"
+	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
+	"github.com/Akashpg-M/polaris/backend/internal/application/spatial"
+	"github.com/Akashpg-M/polaris/backend/internal/core/events"
+)
+
+type ProjectionRebuildReport struct {
+	Scanned    int64 `json:"scanned"`
+	Applied    int64 `json:"applied"`
+	Duplicates int64 `json:"duplicates"`
+	Rejected   int64 `json:"rejected"`
+}
+
+type ProjectionRebuilder struct {
+	store     *repository.RegistryStore
+	projector *RedisProjector
+}
+
+func NewProjectionRebuilder(store *repository.RegistryStore, projector *RedisProjector) *ProjectionRebuilder {
+	return &ProjectionRebuilder{store: store, projector: projector}
+}
+
+type archivedTelemetry struct {
+	EventID        string    `db:"event_id"`
+	TenantID       string    `db:"tenant_id"`
+	DeviceID       string    `db:"device_id"`
+	DeviceBootID   string    `db:"device_boot_id"`
+	CorrelationID  string    `db:"correlation_id"`
+	SequenceNumber uint64    `db:"sequence_number"`
+	AssetType      int32     `db:"asset_type"`
+	Status         int32     `db:"status"`
+	Battery        int32     `db:"battery"`
+	SchemaVersion  int32     `db:"schema_version"`
+	Lat            float64   `db:"lat"`
+	Lon            float64   `db:"lon"`
+	VelocityMPS    float64   `db:"velocity_mps"`
+	HeadingDeg     float64   `db:"heading_deg"`
+	BootStartedAt  time.Time `db:"boot_started_at"`
+	ObservedAt     time.Time `db:"observed_at"`
+	IngestedAt     time.Time `db:"ingested_at"`
+}
+
+func (r *ProjectionRebuilder) Rebuild(ctx context.Context, tenant, device string, batchSize int) (ProjectionRebuildReport, error) {
+	if batchSize < 1 || batchSize > 1000 {
+		batchSize = 250
+	}
+	query := `SELECT event_id,tenant_id,device_id,device_boot_id,sequence_number,asset_type,status,
+lat,lon,COALESCE(velocity_mps,0) velocity_mps,COALESCE(heading_deg,0) heading_deg,COALESCE(battery,0) battery,
+schema_version,correlation_id,boot_started_at,observed_at,ingested_at
+FROM telemetry_history WHERE schema_version=$1`
+	args := []interface{}{events.CurrentSchemaVersion}
+	if tenant != "" {
+		args = append(args, tenant)
+		query += fmt.Sprintf(" AND tenant_id=$%d", len(args))
+	}
+	if device != "" {
+		args = append(args, device)
+		query += fmt.Sprintf(" AND device_id=$%d", len(args))
+	}
+	query += ` ORDER BY tenant_id,device_id,boot_started_at,device_boot_id,sequence_number,id`
+	rows, err := r.store.DB.QueryxContext(ctx, query, args...)
+	if err != nil {
+		return ProjectionRebuildReport{}, err
+	}
+	defer rows.Close()
+	report := ProjectionRebuildReport{}
+	for rows.Next() {
+		if err = ctx.Err(); err != nil {
+			return report, err
+		}
+		var row archivedTelemetry
+		if err = rows.StructScan(&row); err != nil {
+			return report, err
+		}
+		report.Scanned++
+		envelope := archivedEnvelope(row)
+		classification, applyErr := r.projector.ApplyRebuild(ctx, envelope)
+		if applyErr != nil {
+			return report, applyErr
+		}
+		switch classification {
+		case spatial.Accepted, spatial.NewBoot:
+			report.Applied++
+		case spatial.Duplicate:
+			report.Duplicates++
+		default:
+			report.Rejected++
+		}
+		if report.Scanned%int64(batchSize) == 0 {
+			slog.Info("Redis projection rebuild progress", "scanned", report.Scanned, "tenant_id", tenant, "device_id", device)
+		}
+	}
+	return report, rows.Err()
+}
+
+func archivedEnvelope(row archivedTelemetry) *events.TelemetryEnvelope {
+	payload := &pb.SpatialObject{Id: row.DeviceID, TenantId: row.TenantID, DeviceBootId: row.DeviceBootID,
+		SequenceNumber: row.SequenceNumber, BootStartedAt: row.BootStartedAt.UnixMilli(), ObservedAt: row.ObservedAt.UnixMilli(),
+		SchemaVersion: uint32(row.SchemaVersion), Type: pb.NodeType(row.AssetType), Status: pb.NodeStatus(row.Status), Lat: row.Lat, Lon: row.Lon,
+		VelocityMps: row.VelocityMPS, HeadingDeg: row.HeadingDeg, EnergyPercent: row.Battery}
+	return &events.TelemetryEnvelope{EventID: row.EventID, EventType: events.TelemetryEventType, SchemaVersion: uint32(row.SchemaVersion),
+		TenantID: row.TenantID, DeviceID: row.DeviceID, DeviceBootID: row.DeviceBootID, SequenceNumber: row.SequenceNumber,
+		BootStartedAt: row.BootStartedAt.UnixMilli(), ObservedAt: row.ObservedAt.UnixMilli(), IngestedAt: row.IngestedAt.UnixMilli(),
+		CorrelationID: row.CorrelationID, Producer: "polaris.projection-rebuild", Payload: payload}
+}
+```
+
+---
+
+## internal\application\stream\projection_rebuild_integration_test.go
+
+```
+package stream
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	pb "github.com/Akashpg-M/polaris/backend/api/proto/v1"
+	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
+	"github.com/Akashpg-M/polaris/backend/internal/core/auth"
+	"github.com/Akashpg-M/polaris/backend/internal/core/events"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestProjectionRebuildRestoresLatestBootAndSequence(t *testing.T) {
+	dsn, redisAddress := os.Getenv("TEST_POSTGRES_URL"), os.Getenv("TEST_REDIS_ADDR")
+	if dsn == "" || redisAddress == "" {
+		t.Skip("TEST_POSTGRES_URL and TEST_REDIS_ADDR are required")
+	}
+	store, err := repository.NewRegistryStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	client := redis.NewClient(&redis.Options{Addr: redisAddress, DB: 13})
+	defer client.Close()
+	ctx := context.Background()
+	tenant := "rebuild-" + auth.NewID()
+	devices := []string{"device-a", "device-b"}
+	defer func() {
+		_, _ = store.DB.Exec(`DELETE FROM telemetry_history WHERE tenant_id=$1`, tenant)
+		for _, device := range devices {
+			_ = client.Del(ctx, "polaris:twin:"+tenant+":"+device, "polaris:twin:"+tenant+":"+device+":retired_boots").Err()
+			_ = client.ZRem(ctx, "polaris:devices:last-seen", tenant+":"+device).Err()
+		}
+	}()
+	archiver := &KafkaPostgresArchiver{db: store.DB}
+	base := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Millisecond)
+	eventsToArchive := []*events.TelemetryEnvelope{
+		rebuildEnvelope(tenant, "device-a", "boot-old", 2, base, base.Add(20*time.Minute), base.Add(90*time.Minute)),
+		rebuildEnvelope(tenant, "device-a", "boot-new", 2, base.Add(time.Hour), base.Add(80*time.Minute), base.Add(81*time.Minute)),
+		// Inserted after the new boot, but its older boot identity must remain retired.
+		rebuildEnvelope(tenant, "device-a", "boot-old", 3, base, base.Add(30*time.Minute), base.Add(100*time.Minute)),
+		rebuildEnvelope(tenant, "device-a", "boot-new", 1, base.Add(time.Hour), base.Add(70*time.Minute), base.Add(71*time.Minute)),
+		rebuildEnvelope(tenant, "device-b", "boot-only", 1, base, base.Add(10*time.Minute), base.Add(11*time.Minute)),
+	}
+	for _, envelope := range eventsToArchive {
+		if err = archiver.archive(ctx, envelope); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, device := range devices {
+		_ = client.Del(ctx, "polaris:twin:"+tenant+":"+device, "polaris:twin:"+tenant+":"+device+":retired_boots").Err()
+		_ = client.ZRem(ctx, "polaris:devices:last-seen", tenant+":"+device).Err()
+	}
+
+	rebuilder := NewProjectionRebuilder(store, NewRedisProjector(client))
+	report, err := rebuilder.Rebuild(ctx, tenant, "", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Scanned != 5 || report.Applied != 5 {
+		t.Fatalf("unexpected first rebuild report: %+v", report)
+	}
+	state, err := client.HGetAll(ctx, "polaris:twin:"+tenant+":device-a").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state["device_boot_id"] != "boot-new" || state["sequence_number"] != "2" {
+		t.Fatalf("wrong reconstructed state: %#v", state)
+	}
+	if state["last_seen_at"] != strconv.FormatInt(eventsToArchive[1].IngestedAt, 10) {
+		t.Fatalf("rebuild replaced archived last-seen time: %q", state["last_seen_at"])
+	}
+	second, err := rebuilder.Rebuild(ctx, tenant, "", 3)
+	if err != nil || second.Scanned != 5 || second.Duplicates == 0 || second.Applied != 0 {
+		t.Fatalf("unexpected repeat report=%+v err=%v", second, err)
+	}
+	empty, err := rebuilder.Rebuild(ctx, tenant+"-empty", "", 10)
+	if err != nil || empty.Scanned != 0 {
+		t.Fatalf("empty rebuild report=%+v err=%v", empty, err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = rebuilder.Rebuild(cancelled, tenant, "", 2)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled rebuild error=%v", err)
+	}
+}
+
+func rebuildEnvelope(tenant, device, boot string, sequence uint64, bootStart, observed, ingested time.Time) *events.TelemetryEnvelope {
+	payload := &pb.SpatialObject{Id: device, TenantId: tenant, DeviceBootId: boot, SequenceNumber: sequence,
+		BootStartedAt: bootStart.UnixMilli(), ObservedAt: observed.UnixMilli(), SchemaVersion: events.CurrentSchemaVersion,
+		Type: pb.NodeType_NODE_TYPE_DRONE, Status: pb.NodeStatus_NODE_STATUS_ACTIVE, Lat: 13, Lon: 80, EnergyPercent: 80}
+	return &events.TelemetryEnvelope{EventID: auth.NewID(), EventType: events.TelemetryEventType, SchemaVersion: events.CurrentSchemaVersion,
+		TenantID: tenant, DeviceID: device, DeviceBootID: boot, SequenceNumber: sequence, BootStartedAt: bootStart.UnixMilli(),
+		ObservedAt: observed.UnixMilli(), IngestedAt: ingested.UnixMilli(), CorrelationID: auth.NewID(), Producer: events.GatewayProducer, Payload: payload}
 }
 ```
 
@@ -9521,7 +13810,7 @@ redis.call('HSET', KEYS[1],
   'component:spatial/v1', ARGV[9],
   'component:battery/v1', ARGV[10])
 redis.call('ZADD', KEYS[3], ARGV[6], ARGV[8])
-redis.call('PUBLISH', ARGV[7], ARGV[5])
+if ARGV[7] ~= '' then redis.call('PUBLISH', ARGV[7], ARGV[5]) end
 return classification
 `)
 
@@ -9544,6 +13833,14 @@ func dashboardEnvelopeJSON(e *events.TelemetryEnvelope) ([]byte, error) {
 }
 
 func (p *RedisProjector) Apply(ctx context.Context, e *events.TelemetryEnvelope) (spatial.Classification, error) {
+	return p.apply(ctx, e, time.Now().UTC().UnixMilli(), DashboardUpdatesChannel)
+}
+
+func (p *RedisProjector) ApplyRebuild(ctx context.Context, e *events.TelemetryEnvelope) (spatial.Classification, error) {
+	return p.apply(ctx, e, e.IngestedAt, "")
+}
+
+func (p *RedisProjector) apply(ctx context.Context, e *events.TelemetryEnvelope, lastSeen int64, publishChannel string) (spatial.Classification, error) {
 	data, err := dashboardEnvelopeJSON(e)
 	if err != nil {
 		return "", err
@@ -9563,7 +13860,7 @@ func (p *RedisProjector) Apply(ctx context.Context, e *events.TelemetryEnvelope)
 	spatialComponent, _ := json.Marshal(twincore.ComponentEnvelope{Type: "spatial/v1", SchemaVersion: 1, ObservedAt: observedAt, BootID: e.DeviceBootID, SequenceNumber: e.SequenceNumber, Payload: spatialPayload})
 	batteryComponent, _ := json.Marshal(twincore.ComponentEnvelope{Type: "battery/v1", SchemaVersion: 1, ObservedAt: observedAt, BootID: e.DeviceBootID, SequenceNumber: e.SequenceNumber, Payload: batteryPayload})
 	result, err := latestStateScript.Run(ctx, p.client, []string{key, key + ":retired_boots", "polaris:devices:last-seen"},
-		e.DeviceBootID, e.BootStartedAt, e.SequenceNumber, e.EventID, string(data), time.Now().UTC().UnixMilli(), DashboardUpdatesChannel, e.TenantID+":"+e.DeviceID, string(spatialComponent), string(batteryComponent)).Text()
+		e.DeviceBootID, e.BootStartedAt, e.SequenceNumber, e.EventID, string(data), lastSeen, publishChannel, e.TenantID+":"+e.DeviceID, string(spatialComponent), string(batteryComponent)).Text()
 	return spatial.Classification(result), err
 }
 
@@ -9728,9 +14025,14 @@ return 1`)
 
 type Detector struct {
 	redis                    *redis.Client
-	writer                   *kafka.Writer
+	writer                   connectivityWriter
 	stale, offline, interval time.Duration
 	onTransition             func(tenant, device, status string)
+}
+
+type connectivityWriter interface {
+	WriteMessages(context.Context, ...kafka.Message) error
+	Close() error
 }
 
 func (d *Detector) SetTransitionHandler(fn func(tenant, device, status string)) { d.onTransition = fn }
@@ -9754,32 +14056,156 @@ func (d *Detector) Start(ctx context.Context) {
 }
 func (d *Detector) scan(ctx context.Context, next string, age time.Duration) {
 	cutoff := time.Now().Add(-age).UnixMilli()
-	entries, err := d.redis.ZRangeByScoreWithScores(ctx, "polaris:devices:last-seen", &redis.ZRangeBy{Min: "-inf", Max: strconv.FormatInt(cutoff, 10), Offset: 0, Count: 100}).Result()
-	if err != nil {
+	var cursor uint64
+	for {
+		values, nextCursor, err := d.redis.ZScan(ctx, "polaris:devices:last-seen", cursor, "*", 100).Result()
+		if err != nil {
+			return
+		}
+		for index := 0; index+1 < len(values); index += 2 {
+			score, parseErr := strconv.ParseFloat(values[index+1], 64)
+			if parseErr != nil || int64(score) > cutoff {
+				continue
+			}
+			d.transition(ctx, next, redis.Z{Member: values[index], Score: score})
+		}
+		cursor = nextCursor
+		if cursor == 0 {
+			return
+		}
+	}
+}
+
+func (d *Detector) transition(ctx context.Context, next string, z redis.Z) {
+	member, ok := z.Member.(string)
+	if !ok {
 		return
 	}
-	for _, z := range entries {
-		member, ok := z.Member.(string)
-		if !ok {
-			continue
+	parts := strings.SplitN(member, ":", 2)
+	if len(parts) != 2 {
+		return
+	}
+	last := strconv.FormatInt(int64(z.Score), 10)
+	key := "polaris:twin:" + member
+	changed, err := transitionScript.Run(ctx, d.redis, []string{key}, last, next).Int()
+	if err != nil || changed != 1 {
+		return
+	}
+	if d.onTransition != nil {
+		d.onTransition(parts[0], parts[1], next)
+	}
+	sum := sha256.Sum256([]byte(member + ":" + next + ":" + last))
+	eventID := hex.EncodeToString(sum[:])
+	payload, _ := json.Marshal(map[string]interface{}{"event_id": eventID, "event_type": "device.connectivity.changed.v1", "schema_version": 1, "tenant_id": parts[0], "device_id": parts[1], "connectivity_status": next, "last_seen_at": last})
+	_ = d.writer.WriteMessages(ctx, kafka.Message{Key: []byte(member), Value: payload})
+}
+```
+
+---
+
+## internal\application\twin\connectivity_integration_test.go
+
+```
+package twin
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"github.com/segmentio/kafka-go"
+)
+
+type recordingConnectivityWriter struct {
+	mu       sync.Mutex
+	messages []kafka.Message
+}
+
+func (w *recordingConnectivityWriter) WriteMessages(_ context.Context, messages ...kafka.Message) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.messages = append(w.messages, messages...)
+	return nil
+}
+
+func (w *recordingConnectivityWriter) Close() error { return nil }
+
+func testRedis(t *testing.T) *redis.Client {
+	t.Helper()
+	address := os.Getenv("TEST_REDIS_ADDR")
+	if address == "" {
+		t.Skip("TEST_REDIS_ADDR is not configured")
+	}
+	client := redis.NewClient(&redis.Options{Addr: address, DB: 14})
+	if err := client.Ping(context.Background()).Err(); err != nil {
+		t.Skipf("test Redis unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func TestConnectivityScanProcessesEveryDueDeviceAndEmitsOnce(t *testing.T) {
+	ctx := context.Background()
+	client := testRedis(t)
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	const total = 235
+	seen := time.Now().Add(-time.Hour).UnixMilli()
+	for i := 0; i < total; i++ {
+		member := fmt.Sprintf("tenant-a:device-%03d", i)
+		if err := client.HSet(ctx, "polaris:twin:"+member, "last_seen_at", seen, "connectivity_status", "ONLINE").Err(); err != nil {
+			t.Fatal(err)
 		}
-		parts := strings.SplitN(member, ":", 2)
-		if len(parts) != 2 {
-			continue
+		if err := client.ZAdd(ctx, "polaris:devices:last-seen", redis.Z{Member: member, Score: float64(seen)}).Err(); err != nil {
+			t.Fatal(err)
 		}
-		last := strconv.FormatInt(int64(z.Score), 10)
-		key := "polaris:twin:" + member
-		changed, err := transitionScript.Run(ctx, d.redis, []string{key}, last, next).Int()
-		if err != nil || changed != 1 {
-			continue
+	}
+
+	writer := &recordingConnectivityWriter{}
+	detector := &Detector{redis: client, writer: writer}
+	detector.scan(ctx, "OFFLINE", 30*time.Minute)
+	detector.scan(ctx, "OFFLINE", 30*time.Minute)
+
+	for i := 0; i < total; i++ {
+		member := fmt.Sprintf("tenant-a:device-%03d", i)
+		status, err := client.HGet(ctx, "polaris:twin:"+member, "connectivity_status").Result()
+		if err != nil || status != "OFFLINE" {
+			t.Fatalf("%s status=%q err=%v", member, status, err)
 		}
-		if d.onTransition != nil {
-			d.onTransition(parts[0], parts[1], next)
-		}
-		sum := sha256.Sum256([]byte(member + ":" + next + ":" + last))
-		eventID := hex.EncodeToString(sum[:])
-		payload, _ := json.Marshal(map[string]interface{}{"event_id": eventID, "event_type": "device.connectivity.changed.v1", "schema_version": 1, "tenant_id": parts[0], "device_id": parts[1], "connectivity_status": next, "last_seen_at": last})
-		_ = d.writer.WriteMessages(ctx, kafka.Message{Key: []byte(member), Value: payload})
+	}
+	if got := len(writer.messages); got != total {
+		t.Fatalf("published %d transitions, want %d", got, total)
+	}
+}
+
+func TestConnectivityScanDoesNotOverrideFreshHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	client := testRedis(t)
+	if err := client.FlushDB(ctx).Err(); err != nil {
+		t.Fatal(err)
+	}
+	member := "tenant-a:device-race"
+	oldSeen := time.Now().Add(-time.Hour).UnixMilli()
+	newSeen := time.Now().UnixMilli()
+	key := "polaris:twin:" + member
+	if err := client.HSet(ctx, key, "last_seen_at", newSeen, "connectivity_status", "ONLINE").Err(); err != nil {
+		t.Fatal(err)
+	}
+	writer := &recordingConnectivityWriter{}
+	detector := &Detector{redis: client, writer: writer}
+	detector.transition(ctx, "OFFLINE", redis.Z{Member: member, Score: float64(oldSeen)})
+
+	status, err := client.HGet(ctx, key, "connectivity_status").Result()
+	if err != nil || status != "ONLINE" {
+		t.Fatalf("fresh heartbeat changed to %q: %v", status, err)
+	}
+	if len(writer.messages) != 0 {
+		t.Fatalf("published %d stale transitions", len(writer.messages))
 	}
 }
 ```
@@ -9880,6 +14306,28 @@ func Can(role Role, permission string) bool {
 		return false
 	}
 }
+
+// PermissionNames exposes stable product capabilities without leaking the
+// middleware's compact internal permission vocabulary.
+func PermissionNames(role Role) []string {
+	permissions := []string{}
+	if Can(role, "read") {
+		permissions = append(permissions, "registry:read", "twin:read", "mobility:read", "task:read", "command:read")
+	}
+	if Can(role, "mutate") {
+		permissions = append(permissions, "registry:write")
+	}
+	if Can(role, "orchestrate") {
+		permissions = append(permissions, "task:create", "task:cancel", "command:cancel")
+	}
+	if Can(role, "admin_retry") {
+		permissions = append(permissions, "task:retry", "command:retry")
+	}
+	if Can(role, "audit") {
+		permissions = append(permissions, "audit:read")
+	}
+	return permissions
+}
 ```
 
 ---
@@ -9920,6 +14368,39 @@ func TestRolePermissions(t *testing.T) {
 	if !Can(Operator, "orchestrate") || Can(Viewer, "orchestrate") || Can(Operator, "admin_retry") || !Can(TenantAdmin, "admin_retry") {
 		t.Fatal("orchestration permission matrix violated")
 	}
+}
+```
+
+---
+
+## internal\core\auth\permissions_test.go
+
+```
+package auth
+
+import "testing"
+
+func TestPermissionNamesFollowAuthorizationPolicy(t *testing.T) {
+	for _, role := range []Role{PlatformAdmin, TenantAdmin, Operator, Viewer} {
+		if len(PermissionNames(role)) == 0 {
+			t.Fatalf("role %s has no read permissions", role)
+		}
+	}
+	if hasPermission(PermissionNames(Viewer), "registry:write") || hasPermission(PermissionNames(Operator), "command:retry") {
+		t.Fatal("least-privileged role received administrative permissions")
+	}
+	if !hasPermission(PermissionNames(TenantAdmin), "registry:write") || !hasPermission(PermissionNames(PlatformAdmin), "audit:read") {
+		t.Fatal("administrator permission mapping is incomplete")
+	}
+}
+
+func hasPermission(values []string, expected string) bool {
+	for _, value := range values {
+		if value == expected {
+			return true
+		}
+	}
+	return false
 }
 ```
 
@@ -10786,6 +15267,19 @@ type CredentialMetadata struct {
 	RevokedAt    *time.Time `db:"revoked_at" json:"revoked_at,omitempty"`
 }
 
+type OperatorKeyMetadata struct {
+	APIKeyID    string     `db:"api_key_id" json:"api_key_id"`
+	TenantID    *string    `db:"tenant_id" json:"tenant_id,omitempty"`
+	Name        string     `db:"name" json:"name"`
+	TokenPrefix string     `db:"token_prefix" json:"token_prefix"`
+	Role        string     `db:"role" json:"role"`
+	Status      string     `db:"status" json:"status"`
+	IssuedAt    time.Time  `db:"issued_at" json:"issued_at"`
+	ExpiresAt   *time.Time `db:"expires_at" json:"expires_at,omitempty"`
+	LastUsedAt  *time.Time `db:"last_used_at" json:"last_used_at,omitempty"`
+	RevokedAt   *time.Time `db:"revoked_at" json:"revoked_at,omitempty"`
+}
+
 func ValidTransition(from, to string) bool {
 	switch from + ">" + to {
 	case "REGISTERED>ACTIVE", "REGISTERED>DECOMMISSIONED", "ACTIVE>SUSPENDED", "ACTIVE>DECOMMISSIONED", "SUSPENDED>ACTIVE", "SUSPENDED>DECOMMISSIONED":
@@ -10977,26 +15471,30 @@ type Target struct {
 }
 
 type Task struct {
-	TaskID           string          `db:"task_id" json:"task_id"`
-	TenantID         string          `db:"tenant_id" json:"tenant_id"`
-	ProjectID        *string         `db:"project_id" json:"project_id,omitempty"`
-	TaskType         string          `db:"task_type" json:"task_type"`
-	Status           string          `db:"status" json:"status"`
-	Priority         string          `db:"priority" json:"priority"`
-	Requirements     json.RawMessage `db:"requirements" json:"requirements"`
-	Target           json.RawMessage `db:"target" json:"target"`
-	AssignedDeviceID *string         `db:"assigned_device_id" json:"assigned_device_id,omitempty"`
-	CorrelationID    string          `db:"correlation_id" json:"correlation_id"`
-	CreatedBy        string          `db:"created_by" json:"created_by"`
-	Version          int64           `db:"version" json:"version"`
-	CreatedAt        time.Time       `db:"created_at" json:"created_at"`
-	UpdatedAt        time.Time       `db:"updated_at" json:"updated_at"`
-	AssignedAt       *time.Time      `db:"assigned_at" json:"assigned_at,omitempty"`
-	StartedAt        *time.Time      `db:"started_at" json:"started_at,omitempty"`
-	CompletedAt      *time.Time      `db:"completed_at" json:"completed_at,omitempty"`
-	FailedAt         *time.Time      `db:"failed_at" json:"failed_at,omitempty"`
-	ExpiresAt        time.Time       `db:"expires_at" json:"expires_at"`
-	FailureReason    *string         `db:"failure_reason" json:"failure_reason,omitempty"`
+	TaskID                  string          `db:"task_id" json:"task_id"`
+	TenantID                string          `db:"tenant_id" json:"tenant_id"`
+	ProjectID               *string         `db:"project_id" json:"project_id,omitempty"`
+	TaskType                string          `db:"task_type" json:"task_type"`
+	Status                  string          `db:"status" json:"status"`
+	Priority                string          `db:"priority" json:"priority"`
+	Requirements            json.RawMessage `db:"requirements" json:"requirements"`
+	Target                  json.RawMessage `db:"target" json:"target"`
+	AssignedDeviceID        *string         `db:"assigned_device_id" json:"assigned_device_id,omitempty"`
+	CorrelationID           string          `db:"correlation_id" json:"correlation_id"`
+	CreatedBy               string          `db:"created_by" json:"created_by"`
+	Version                 int64           `db:"version" json:"version"`
+	CreatedAt               time.Time       `db:"created_at" json:"created_at"`
+	UpdatedAt               time.Time       `db:"updated_at" json:"updated_at"`
+	AssignedAt              *time.Time      `db:"assigned_at" json:"assigned_at,omitempty"`
+	StartedAt               *time.Time      `db:"started_at" json:"started_at,omitempty"`
+	CompletedAt             *time.Time      `db:"completed_at" json:"completed_at,omitempty"`
+	FailedAt                *time.Time      `db:"failed_at" json:"failed_at,omitempty"`
+	ExpiresAt               time.Time       `db:"expires_at" json:"expires_at"`
+	FailureReason           *string         `db:"failure_reason" json:"failure_reason,omitempty"`
+	NextEvaluationAt        time.Time       `db:"next_evaluation_at" json:"next_evaluation_at"`
+	LastSchedulingAttemptAt *time.Time      `db:"last_scheduling_attempt_at" json:"last_scheduling_attempt_at,omitempty"`
+	SchedulingAttempts      int             `db:"scheduling_attempts" json:"scheduling_attempts"`
+	SchedulingReason        *string         `db:"scheduling_reason" json:"scheduling_reason,omitempty"`
 }
 
 func ValidTransition(from, to Status) bool {
@@ -11736,12 +16234,77 @@ func numeric(v any) (float64, bool) { n, ok := v.(float64); return n, ok }
 
 ---
 
+## internal\modules\mobility\model\h3_cell_test.go
+
+```
+package model
+
+import (
+	"encoding/json"
+	"math"
+	"testing"
+)
+
+func TestH3CellJSONIsBrowserSafeAndExact(t *testing.T) {
+	original := H3Cell(math.MaxUint64)
+	raw, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "\"ffffffffffffffff\"" {
+		t.Fatalf("unexpected JSON %s", raw)
+	}
+	var decoded H3Cell
+	if err = json.Unmarshal(raw, &decoded); err != nil || decoded != original {
+		t.Fatalf("decoded=%s err=%v", decoded, err)
+	}
+	for _, invalid := range []string{`123`, `""`, `"not-h3"`, `"10000000000000000"`, `null`} {
+		if json.Unmarshal([]byte(invalid), &decoded) == nil {
+			t.Fatalf("accepted %s", invalid)
+		}
+	}
+}
+```
+
+---
+
 ## internal\modules\mobility\model\model.go
 
 ```
 package model
 
-import "time"
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"time"
+)
+
+// H3Cell is numeric internally but an opaque hexadecimal string in JSON so a
+// browser never rounds a 64-bit cell identifier.
+type H3Cell uint64
+
+func (c H3Cell) String() string               { return strconv.FormatUint(uint64(c), 16) }
+func (c H3Cell) MarshalJSON() ([]byte, error) { return json.Marshal(c.String()) }
+func (c *H3Cell) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(raw, []byte("null")) {
+		return fmt.Errorf("h3 cell cannot be null")
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return fmt.Errorf("h3 cell must be a hexadecimal string: %w", err)
+	}
+	if len(text) < 1 || len(text) > 16 {
+		return fmt.Errorf("invalid h3 cell length")
+	}
+	v, err := strconv.ParseUint(text, 16, 64)
+	if err != nil {
+		return fmt.Errorf("invalid h3 cell: %w", err)
+	}
+	*c = H3Cell(v)
+	return nil
+}
 
 type MobilityProfile string
 
@@ -11766,7 +16329,7 @@ type SpatialState struct {
 	HeadingDegrees   *float64        `json:"heading_degrees,omitempty"`
 	SpeedMPS         *float64        `json:"speed_mps,omitempty"`
 	MobilityProfile  MobilityProfile `json:"mobility_profile"`
-	H3Cell           uint64          `json:"h3_cell"`
+	H3Cell           H3Cell          `json:"h3_cell"`
 	ObservedAt       time.Time       `json:"observed_at"`
 	IndexedAt        time.Time       `json:"indexed_at"`
 	BootID           string          `json:"boot_id"`
@@ -12986,12 +17549,14 @@ type EdgeTrafficState struct {
 	LastObservedAt time.Time `json:"last_observed_at"`
 	Confidence     float64   `json:"confidence"`
 }
+
 type TrafficObservation struct {
 	Position       model.Position
 	HeadingDegrees *float64
 	SpeedMPS       float64
 	ObservedAt     time.Time
 }
+
 type TrafficManager struct {
 	mu        sync.RWMutex
 	graph     *RoadGraph
@@ -13475,7 +18040,7 @@ func (m *Manager) Upsert(in model.SpatialState) error {
 	if e != nil {
 		return e
 	}
-	in.H3Cell = cell
+	in.H3Cell = model.H3Cell(cell)
 	lock := &m.deviceLocks[hashDevice(in.TenantID+"\x00"+in.DeviceID)%uint(len(m.deviceLocks))]
 	lock.Lock()
 	defer lock.Unlock()
@@ -13507,7 +18072,7 @@ func (m *Manager) Upsert(in model.SpatialState) error {
 		in.IndexedAt = now
 	}
 	in.Position = in.ReportedPosition
-	if exists && old.region == region && old.state.H3Cell == cell && DistanceMeters(old.state.Position, in.ReportedPosition) < m.cfg.MinMoveMeters && now.Sub(old.state.IndexedAt) < m.cfg.MaxIndexAge {
+	if exists && old.region == region && old.state.H3Cell == model.H3Cell(cell) && DistanceMeters(old.state.Position, in.ReportedPosition) < m.cfg.MinMoveMeters && now.Sub(old.state.IndexedAt) < m.cfg.MaxIndexAge {
 		in.Position = old.state.Position
 		in.IndexedAt = old.state.IndexedAt
 	}

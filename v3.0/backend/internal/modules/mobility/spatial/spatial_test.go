@@ -22,6 +22,7 @@ func ids(v []SpatialCandidate) []string {
 	}
 	return out
 }
+
 func TestGeodesicEdgeCases(t *testing.T) {
 	cases := []struct {
 		a, b     model.Position

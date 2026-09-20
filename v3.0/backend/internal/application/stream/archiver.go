@@ -49,17 +49,18 @@ func (a *KafkaPostgresArchiver) archive(ctx context.Context, e *events.Telemetry
 		INSERT INTO telemetry_history
 		(event_id, tenant_id, device_id, device_boot_id, sequence_number, asset_type,
 		 lat, lon, geom, status, velocity_mps, heading_deg, battery, observed_at,
-		 ingested_at, schema_version, correlation_id, recorded_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,ST_SetSRID(ST_MakePoint($8,$7),4326),$9,$10,$11,$12,$13::timestamptz,$14::timestamptz,$15,$16,($13::timestamptz AT TIME ZONE 'UTC'))
+		 ingested_at, schema_version, correlation_id, recorded_at, boot_started_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,ST_SetSRID(ST_MakePoint($8,$7),4326),$9,$10,$11,$12,$13::timestamptz,$14::timestamptz,$15,$16,($13::timestamptz AT TIME ZONE 'UTC'),$17::timestamptz)
 		ON CONFLICT DO NOTHING`,
 		e.EventID, e.TenantID, e.DeviceID, e.DeviceBootID, e.SequenceNumber, int(p.Type),
 		p.Lat, p.Lon, int(p.Status), p.VelocityMps, p.HeadingDeg, p.EnergyPercent,
-		time.UnixMilli(e.ObservedAt), time.UnixMilli(e.IngestedAt), e.SchemaVersion, e.CorrelationID)
+		time.UnixMilli(e.ObservedAt), time.UnixMilli(e.IngestedAt), e.SchemaVersion, e.CorrelationID, time.UnixMilli(e.BootStartedAt))
 	return err
 }
 
-func (a *KafkaPostgresArchiver) sendToDLQ(ctx context.Context, msg kafka.Message, reason string) error {
+func (a *KafkaPostgresArchiver) sendToDLQ(ctx context.Context, msg kafka.Message, code, reason string) error {
 	return a.writer.WriteMessages(ctx, kafka.Message{Key: msg.Key, Value: msg.Value, Headers: []kafka.Header{
+		{Key: "failure_category", Value: []byte("PERMANENT_EVENT_FAILURE")}, {Key: "error_code", Value: []byte(code)},
 		{Key: "error_reason", Value: []byte(reason)}, {Key: "source_topic", Value: []byte(msg.Topic)},
 		{Key: "source_partition", Value: []byte(fmt.Sprint(msg.Partition))}, {Key: "source_offset", Value: []byte(fmt.Sprint(msg.Offset))},
 		{Key: "failed_at", Value: []byte(time.Now().UTC().Format(time.RFC3339Nano))},
@@ -69,33 +70,22 @@ func (a *KafkaPostgresArchiver) sendToDLQ(ctx context.Context, msg kafka.Message
 func (a *KafkaPostgresArchiver) process(ctx context.Context, msg kafka.Message) bool {
 	e, err := events.Unmarshal(msg.Value)
 	if err != nil {
-		if dlqErr := a.sendToDLQ(ctx, msg, err.Error()); dlqErr != nil {
+		if dlqErr := a.sendToDLQ(ctx, msg, telemetryFailureCode(err), err.Error()); dlqErr != nil {
 			slog.Error("archive poison event DLQ failed", "error", dlqErr)
 			return false
 		}
 		return true
 	}
-	var lastErr error
-	for attempt := 1; attempt <= a.maxRetries; attempt++ {
+	for attempt := 1; ; attempt++ {
 		if err := a.archive(ctx, e); err == nil {
 			return true
 		} else {
-			lastErr = err
+			slog.Warn("transient PostgreSQL archive failure", "event_id", e.EventID, "attempt", attempt, "error", err)
 		}
-		slog.Warn("transient PostgreSQL archive failure", "event_id", e.EventID, "attempt", attempt, "error", lastErr)
-		if attempt < a.maxRetries {
-			select {
-			case <-time.After(time.Duration(attempt*50) * time.Millisecond):
-			case <-ctx.Done():
-				return false
-			}
+		if !waitForProcessingRetry(ctx, attempt, a.maxRetries) {
+			return false
 		}
 	}
-	if err := a.sendToDLQ(ctx, msg, "retry_exhausted: "+lastErr.Error()); err != nil {
-		slog.Error("archive retry-exhausted DLQ failed", "error", err)
-		return false
-	}
-	return true
 }
 
 func (a *KafkaPostgresArchiver) Start(ctx context.Context) {

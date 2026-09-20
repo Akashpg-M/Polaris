@@ -1,0 +1,4 @@
+import { PageHeader } from '../components/ui/PageHeader';
+import { ErrorState, PageLoader } from '../components/ui/States';
+import { useCapabilities } from '../features/fleet/queries';
+export default function RegistryCapabilities(){const q=useCapabilities();return <div className="page-stack"><PageHeader eyebrow="Capability model" title="Capability catalog" description="Tenant-visible capability definitions. Device assignment and configuration are managed on each registry device page."/>{q.isLoading?<PageLoader/>:q.error?<ErrorState error={q.error} retry={()=>void q.refetch()}/>:<div className="capability-grid">{q.data?.map(c=><article key={c.capability_id}><h2>{c.display_name}</h2><code>{c.capability_id}</code><p>{c.description||'No description supplied.'}</p><pre>{JSON.stringify(c.configuration,null,2)}</pre></article>)}</div>}</div>}

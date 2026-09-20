@@ -48,6 +48,8 @@ type Manager struct {
 func NewManager(c ManagerConfig) *Manager {
 	return &Manager{cfg: c, shards: map[string]map[uint64]*MobilityShard{}, locations: map[string]location{}}
 }
+
+
 func hashDevice(v string) uint {
 	var h uint = 2166136261
 	for i := 0; i < len(v); i++ {
@@ -55,6 +57,8 @@ func hashDevice(v string) uint {
 	}
 	return h
 }
+
+//gives the cell of the correcpondong latlon
 func (m *Manager) cell(p model.Position) (uint64, uint64, error) {
 	c, e := h3.LatLngToCell(h3.NewLatLng(p.Latitude, p.Longitude), m.cfg.H3Resolution)
 	if e != nil {
@@ -63,6 +67,7 @@ func (m *Manager) cell(p model.Position) (uint64, uint64, error) {
 	parent, e := c.Parent(m.cfg.ShardResolution)
 	return uint64(c), uint64(parent), e
 }
+
 func (m *Manager) getShard(tenant string, region uint64, create bool) *MobilityShard {
 	m.shardsMu.RLock()
 	s := m.shards[tenant][region]
@@ -89,7 +94,7 @@ func (m *Manager) Upsert(in model.SpatialState) error {
 	if e != nil {
 		return e
 	}
-	in.H3Cell = cell
+	in.H3Cell = model.H3Cell(cell)
 	lock := &m.deviceLocks[hashDevice(in.TenantID+"\x00"+in.DeviceID)%uint(len(m.deviceLocks))]
 	lock.Lock()
 	defer lock.Unlock()
@@ -121,7 +126,7 @@ func (m *Manager) Upsert(in model.SpatialState) error {
 		in.IndexedAt = now
 	}
 	in.Position = in.ReportedPosition
-	if exists && old.region == region && old.state.H3Cell == cell && DistanceMeters(old.state.Position, in.ReportedPosition) < m.cfg.MinMoveMeters && now.Sub(old.state.IndexedAt) < m.cfg.MaxIndexAge {
+	if exists && old.region == region && old.state.H3Cell == model.H3Cell(cell) && DistanceMeters(old.state.Position, in.ReportedPosition) < m.cfg.MinMoveMeters && now.Sub(old.state.IndexedAt) < m.cfg.MaxIndexAge {
 		in.Position = old.state.Position
 		in.IndexedAt = old.state.IndexedAt
 	}
@@ -198,6 +203,7 @@ func (m *Manager) Remove(tenant, device string) error {
 	delete(s.devices, device)
 	return s.Index.Remove(tenant, device)
 }
+
 func (m *Manager) RemoveTenant(tenant string) error {
 	m.locationsMu.RLock()
 	devices := []string{}
@@ -215,6 +221,7 @@ func (m *Manager) RemoveTenant(tenant string) error {
 	}
 	return nil
 }
+
 func (m *Manager) Get(tenant, device string) (model.SpatialState, bool) {
 	m.locationsMu.RLock()
 	defer m.locationsMu.RUnlock()
@@ -277,12 +284,15 @@ func (m *Manager) Nearby(tenant string, p model.Position, radius float64, limit 
 	return out, nil
 }
 
+
 func (m *Manager) EvictInactive(tenant, device, lifecycle, connectivity string) error {
 	if lifecycle != "ACTIVE" || connectivity == "STALE" || connectivity == "OFFLINE" {
 		return m.Remove(tenant, device)
 	}
 	return nil
 }
+
+
 func (m *Manager) Rebuild(states []model.SpatialState) error {
 	sort.Slice(states, func(i, j int) bool {
 		if states[i].TenantID != states[j].TenantID {
@@ -297,6 +307,7 @@ func (m *Manager) Rebuild(states []model.SpatialState) error {
 	}
 	return nil
 }
+
 func (m *Manager) Snapshot() []model.SpatialState {
 	m.locationsMu.RLock()
 	defer m.locationsMu.RUnlock()

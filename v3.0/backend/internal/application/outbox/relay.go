@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math/rand/v2"
+	"sync"
 	"time"
 
 	"github.com/Akashpg-M/polaris/backend/internal/adapter/repository"
@@ -17,14 +19,49 @@ const (
 	CommandTopic       = "device.command.v1"
 	CommandAckTopic    = "device.command.ack.v1"
 	CommandResultTopic = "device.command.result.v1"
+	CommandDLQTopic    = "device.command.dead-letter.v1"
 )
 
 type Relay struct {
-	store    *repository.RegistryStore
-	writer   *kafka.Writer
-	batch    int
-	interval time.Duration
-	done     chan struct{}
+	store                    *repository.RegistryStore
+	writer                   *kafka.Writer
+	batch                    int
+	interval                 time.Duration
+	done                     chan struct{}
+	mu                       sync.RWMutex
+	running                  bool
+	lastSuccess, lastFailure time.Time
+}
+
+type RelayStatus struct {
+	Running     bool       `json:"running"`
+	LastSuccess *time.Time `json:"last_success,omitempty"`
+	LastFailure *time.Time `json:"last_failure,omitempty"`
+}
+
+func (r *Relay) Status() RelayStatus {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	v := RelayStatus{Running: r.running}
+	if !r.lastSuccess.IsZero() {
+		t := r.lastSuccess
+		v.LastSuccess = &t
+	}
+	if !r.lastFailure.IsZero() {
+		t := r.lastFailure
+		v.LastFailure = &t
+	}
+	return v
+}
+func (r *Relay) setRunning(v bool) { r.mu.Lock(); r.running = v; r.mu.Unlock() }
+func (r *Relay) record(success bool) {
+	r.mu.Lock()
+	if success {
+		r.lastSuccess = time.Now().UTC()
+	} else {
+		r.lastFailure = time.Now().UTC()
+	}
+	r.mu.Unlock()
 }
 
 func New(store *repository.RegistryStore, broker string, batch int, interval time.Duration) *Relay {
@@ -34,6 +71,8 @@ func New(store *repository.RegistryStore, broker string, batch int, interval tim
 	return &Relay{store: store, writer: &kafka.Writer{Addr: kafka.TCP(broker), Balancer: &kafka.Hash{}}, batch: batch, interval: interval, done: make(chan struct{})}
 }
 func (r *Relay) Start(ctx context.Context) {
+	r.setRunning(true)
+	defer r.setRunning(false)
 	defer close(r.done)
 	defer r.writer.Close()
 	ticker := time.NewTicker(r.interval)
@@ -79,13 +118,17 @@ func (r *Relay) flush(ctx context.Context) {
 		// Kafka may have accepted a subset. Replay the complete batch: every
 		// downstream consumer is idempotent and this preserves at-least-once.
 		for _, e := range events {
-			_ = r.store.MarkOutboxFailed(ctx, e.OutboxID, err.Error())
+			base := time.Second << min(e.AttemptCount, 6)
+			delay := base + time.Duration(rand.Int64N(int64(max(base/4, time.Millisecond))))
+			_ = r.store.MarkOutboxFailed(ctx, e.OutboxID, err.Error(), delay)
 		}
+		r.record(false)
 		return
 	}
 	if err = r.store.MarkOutboxPublishedBatch(ctx, ids); err != nil {
 		slog.Error("outbox batch publish marker failed; events will replay", "events", len(ids), "error", err)
 	}
+	r.record(true)
 }
 
 func route(e repository.OutboxEvent) (string, string, []byte) {

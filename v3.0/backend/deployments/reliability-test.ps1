@@ -2,6 +2,8 @@ $ErrorActionPreference = "Stop"
 $deploymentDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $backendDir = Resolve-Path (Join-Path $deploymentDir "..")
 $rootDir = Resolve-Path (Join-Path $backendDir "..")
+. (Join-Path $deploymentDir 'deployment-common.ps1')
+Initialize-DeploymentEnvironment
 
 & (Join-Path $deploymentDir "smoke-test.ps1")
 
@@ -10,7 +12,10 @@ try {
   go test ./...
   if ($LASTEXITCODE -ne 0) { throw "Unit reliability tests failed" }
   $env:REDIS_URL = "redis://127.0.0.1:6379/0"
-  $env:POSTGRES_URL = "postgres://polaris_user:polaris_password@127.0.0.1:5432/polaris_core?sslmode=disable"
+  $postgresUser = Get-DeploymentValue 'POSTGRES_USER' 'polaris_user'
+  $postgresDB = Get-DeploymentValue 'POSTGRES_DB' 'polaris_core'
+  $postgresPassword = [uri]::EscapeDataString((Get-DeploymentValue 'POSTGRES_PASSWORD' ''))
+  $env:POSTGRES_URL = "postgres://${postgresUser}:${postgresPassword}@127.0.0.1:5432/${postgresDB}?sslmode=disable"
   go test -count=1 -tags=integration -v ./internal/application/stream
   if ($LASTEXITCODE -ne 0) { throw "Live dependency reliability tests failed" }
 } finally { Pop-Location }

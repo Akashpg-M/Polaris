@@ -39,21 +39,31 @@ func (s *deviceSession) close(code int, reason string) {
 }
 
 type DeviceConnectionManager struct {
-	mu        sync.RWMutex
-	sessions  map[string]*deviceSession
-	gatewayID string
-	lease     time.Duration
-	owners    *repository.ConnectionOwnershipStore
-	store     *repository.RegistryStore
-	redis     *redis.Client
-	metrics   *orchestration.Metrics
+	mu         sync.RWMutex
+	sessions   map[string]*deviceSession
+	gatewayID  string
+	lease      time.Duration
+	owners     *repository.ConnectionOwnershipStore
+	store      *repository.RegistryStore
+	redis      *redis.Client
+	metrics    *orchestration.Metrics
+	subscriber *repository.ResilientRedisSubscriber
 }
 
 func NewDeviceConnectionManager(gatewayID string, lease time.Duration, redisClient *redis.Client, store *repository.RegistryStore, metrics *orchestration.Metrics) *DeviceConnectionManager {
 	if gatewayID == "" {
 		gatewayID = "gateway-1"
 	}
-	return &DeviceConnectionManager{sessions: map[string]*deviceSession{}, gatewayID: gatewayID, lease: lease, owners: repository.NewConnectionOwnershipStore(redisClient, lease), store: store, redis: redisClient, metrics: metrics}
+	return &DeviceConnectionManager{
+		sessions:   map[string]*deviceSession{},
+		gatewayID:  gatewayID,
+		lease:      lease,
+		owners:     repository.NewConnectionOwnershipStore(redisClient, lease),
+		store:      store,
+		redis:      redisClient,
+		metrics:    metrics,
+		subscriber: repository.NewResilientRedisSubscriber(redisClient, repository.GatewayCommandChannel(gatewayID)),
+	}
 }
 
 func deviceKey(tenant, device string) string { return tenant + ":" + device }
@@ -197,8 +207,6 @@ func (m *DeviceConnectionManager) ReconcileDevice(ctx context.Context, tenant, d
 }
 
 func (m *DeviceConnectionManager) StartSubscriber(ctx context.Context) {
-	pubsub := m.redis.Subscribe(ctx, repository.GatewayCommandChannel(m.gatewayID))
-	defer pubsub.Close()
 	const workers = 16
 	queues := make([]chan command.Envelope, workers)
 	var workerWG sync.WaitGroup
@@ -220,10 +228,10 @@ func (m *DeviceConnectionManager) StartSubscriber(ctx context.Context) {
 		}
 		workerWG.Wait()
 	}()
-	for message := range pubsub.Channel() {
+	m.subscriber.Run(ctx, func(message *redis.Message) {
 		var envelope command.Envelope
 		if json.Unmarshal([]byte(message.Payload), &envelope) != nil || envelope.FrameType != "COMMAND" {
-			continue
+			return
 		}
 		if envelope.DeliveryObservation != nil {
 			envelope.DeliveryObservation.GatewayReceivedAt = time.Now().UTC()
@@ -233,9 +241,14 @@ func (m *DeviceConnectionManager) StartSubscriber(ctx context.Context) {
 		select {
 		case queues[int(h.Sum32())%len(queues)] <- envelope:
 		case <-ctx.Done():
-			return
 		}
-	}
+	})
+}
+
+func (m *DeviceConnectionManager) SubscriberHealthy() bool { return m.subscriber.Healthy() }
+
+func (m *DeviceConnectionManager) SubscriberState() repository.RedisSubscriberState {
+	return m.subscriber.State()
 }
 
 func (m *DeviceConnectionManager) OwnershipStore() *repository.ConnectionOwnershipStore {

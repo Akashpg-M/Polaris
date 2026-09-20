@@ -247,7 +247,7 @@ export interface SpatialState {
   heading_degrees?: number;
   speed_mps?: number;
   mobility_profile: MobilityProfile;
-  h3_cell: number;
+  h3_cell: string;
   observed_at: string;
   indexed_at: string;
   boot_id: string;
@@ -324,3 +324,57 @@ export interface PredictedZone {
   target_class: number;
   tenant_id: string;
 }
+
+export type CredentialStatus = 'ACTIVE' | 'REVOKED' | 'EXPIRED';
+export interface CredentialMetadata {
+  credential_id: string;
+  token_prefix: string;
+  status: CredentialStatus;
+  issued_at: string;
+  expires_at?: string;
+  last_used_at?: string;
+  revoked_at?: string;
+}
+export interface CredentialIssueResult { credential: CredentialMetadata; secret: string }
+
+export interface AuditEvent {
+  audit_id: string;
+  tenant_id: string;
+  actor_type: string;
+  actor_id: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  request_id: string;
+  outcome: string;
+  created_at: string;
+}
+
+export interface GatewayReadiness {
+  status: string;
+  dependency?: string;
+  error?: string;
+  runtime?: Record<string, number>;
+}
+export interface HealthResponse { status: string }
+export interface OrchestrationMetrics {
+  tasks_created_total: number;
+  tasks_completed_total: number;
+  tasks_failed_total: number;
+  commands_created_total: number;
+  commands_delivered_total: number;
+  commands_acknowledged_total: number;
+  commands_retried_total: number;
+  commands_expired_total: number;
+  commands_failed_total: number;
+  active_device_connections: number;
+  pending_commands: number;
+}
+
+export interface DeviceCommandEnvelope {
+  frame_type: 'COMMAND'; command_id: string; command_type: string; schema_version: number;
+  tenant_id: string; device_id: string; task_id: string; sequence_number: number;
+  created_at: string; expires_at: string; correlation_id: string; causation_id: string;
+  payload: Record<string, unknown>;
+}
+export type DeviceAckStatus = 'ACCEPTED' | 'REJECTED' | 'DUPLICATE' | 'EXPIRED' | 'UNSUPPORTED';

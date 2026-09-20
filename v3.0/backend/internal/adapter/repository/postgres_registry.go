@@ -16,10 +16,14 @@ import (
 )
 
 var (
-	ErrNotFound          = errors.New("registry resource not found")
-	ErrConflict          = errors.New("registry resource already exists")
-	ErrForbidden         = errors.New("registry operation forbidden")
-	ErrInvalidTransition = errors.New("invalid lifecycle transition")
+	ErrNotFound              = errors.New("registry resource not found")
+	ErrConflict              = errors.New("registry resource already exists")
+	ErrForbidden             = errors.New("registry operation forbidden")
+	ErrInvalidTransition     = errors.New("invalid lifecycle transition")
+	ErrIdempotencyConflict   = errors.New("idempotency key was used with a different request")
+	ErrIdempotencyInProgress = errors.New("idempotent request is still in progress")
+	ErrSecretReplay          = errors.New("one-time secret cannot be replayed")
+	ErrInvalidCursor         = errors.New("invalid repository cursor")
 )
 
 type RegistryStore struct{ DB *sqlx.DB }
@@ -69,7 +73,11 @@ func insertAuditOutbox(ctx context.Context, tx *sqlx.Tx, tenant, actorID, action
 		return err
 	}
 	eventID := auth.NewID()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO audit_events(audit_id,tenant_id,actor_type,actor_id,action,resource_type,resource_id,request_id,outcome) VALUES($1,NULLIF($2,''),'OPERATOR',$3,$4,$5,$6,$7,'SUCCESS')`, auth.NewID(), tenant, actorID, action, resourceType, resourceID, requestID); err != nil {
+	actorType := "OPERATOR"
+	if actorID == "reconciler" {
+		actorType = "SYSTEM"
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO audit_events(audit_id,tenant_id,actor_type,actor_id,action,resource_type,resource_id,request_id,outcome) VALUES($1,NULLIF($2,''),$3,$4,$5,$6,$7,$8,'SUCCESS')`, auth.NewID(), tenant, actorType, actorID, action, resourceType, resourceID, requestID); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO outbox_events(outbox_id,aggregate_type,aggregate_id,tenant_id,event_id,event_type,schema_version,payload,status) VALUES($1,$2,$3,$4,$5,$6,1,$7,'PENDING')`, auth.NewID(), resourceType, resourceID, tenant, eventID, eventType, b)
@@ -94,19 +102,27 @@ func (s *RegistryStore) ResolveOperator(ctx context.Context, raw string) (auth.O
 		return auth.OperatorPrincipal{}, auth.ErrInvalidCredential
 	}
 	var row struct {
-		ID      string         `db:"api_key_id"`
-		Tenant  sql.NullString `db:"tenant_id"`
-		Role    string         `db:"role"`
-		Hash    []byte         `db:"token_hash"`
-		Status  string         `db:"status"`
-		Expires sql.NullTime   `db:"expires_at"`
+		ID           string         `db:"api_key_id"`
+		Tenant       sql.NullString `db:"tenant_id"`
+		Role         string         `db:"role"`
+		Hash         []byte         `db:"token_hash"`
+		Status       string         `db:"status"`
+		Expires      sql.NullTime   `db:"expires_at"`
+		TenantStatus sql.NullString `db:"tenant_status"`
 	}
-	err = s.DB.GetContext(ctx, &row, `SELECT api_key_id,tenant_id,role,token_hash,status,expires_at FROM operator_api_keys WHERE token_prefix=$1`, prefix)
-	if err != nil || row.Status != "ACTIVE" || (row.Expires.Valid && time.Now().After(row.Expires.Time)) || !auth.Verify(raw, row.Hash) {
+	err = s.DB.GetContext(ctx, &row, `SELECT k.api_key_id,k.tenant_id,k.role,k.token_hash,k.status,k.expires_at,t.status AS tenant_status FROM operator_api_keys k LEFT JOIN tenants t ON t.tenant_id=k.tenant_id WHERE k.token_prefix=$1`, prefix)
+	if err != nil || row.Status != "ACTIVE" || (row.Expires.Valid && time.Now().After(row.Expires.Time)) || !auth.Verify(raw, row.Hash) || !operatorTenantActive(auth.Role(row.Role), row.Tenant, row.TenantStatus) {
 		return auth.OperatorPrincipal{}, auth.ErrInvalidCredential
 	}
 	_, _ = s.DB.ExecContext(ctx, `UPDATE operator_api_keys SET last_used_at=NOW() WHERE api_key_id=$1`, row.ID)
 	return auth.OperatorPrincipal{APIKeyID: row.ID, TenantID: row.Tenant.String, Role: auth.Role(row.Role)}, nil
+}
+
+func operatorTenantActive(role auth.Role, tenant, status sql.NullString) bool {
+	if role == auth.PlatformAdmin {
+		return true
+	}
+	return tenant.Valid && tenant.String != "" && status.Valid && status.String == "ACTIVE"
 }
 
 func (s *RegistryStore) ResolveDevice(ctx context.Context, raw string) (auth.DevicePrincipal, error) {
@@ -203,6 +219,11 @@ func (s *RegistryStore) ListProjects(ctx context.Context, tenant string) ([]regi
 	err := s.DB.SelectContext(ctx, &v, `SELECT * FROM projects WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 100`, tenant)
 	return v, err
 }
+func (s *RegistryStore) ListProjectsPage(ctx context.Context, tenant string, limit int, cursor string) ([]registry.Project, error) {
+	v := []registry.Project{}
+	err := s.DB.SelectContext(ctx, &v, `SELECT * FROM projects WHERE tenant_id=$1 AND project_id>$2 ORDER BY project_id LIMIT $3`, tenant, cursor, limit)
+	return v, err
+}
 func (s *RegistryStore) GetProject(ctx context.Context, tenant, id string) (registry.Project, error) {
 	var v registry.Project
 	err := s.DB.GetContext(ctx, &v, `SELECT * FROM projects WHERE tenant_id=$1 AND project_id=$2`, tenant, id)
@@ -239,6 +260,15 @@ func (s *RegistryStore) CreateDevice(ctx context.Context, d registry.Device, act
 		return err
 	}
 	defer tx.Rollback()
+	if d.ProjectID != nil {
+		var exists bool
+		if err = tx.GetContext(ctx, &exists, `SELECT EXISTS(SELECT 1 FROM projects WHERE tenant_id=$1 AND project_id=$2)`, d.TenantID, *d.ProjectID); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO devices(tenant_id,device_id,project_id,device_type_id,display_name,lifecycle_status,firmware_version,software_version,model_version,metadata) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, d.TenantID, d.DeviceID, d.ProjectID, d.DeviceTypeID, d.DisplayName, d.LifecycleStatus, d.FirmwareVersion, d.SoftwareVersion, d.ModelVersion, d.Metadata)
 	if err != nil {
 		return mapPQ(err)
@@ -275,7 +305,7 @@ func (s *RegistryStore) UpdateDevice(ctx context.Context, tenant, id string, dis
 	return tx.Commit()
 }
 func (s *RegistryStore) ListDevices(ctx context.Context, tenant string, limit int, cursor, projectID, deviceType, lifecycle, capability string) ([]registry.Device, error) {
-	if limit < 1 || limit > 100 {
+	if limit < 1 || limit > 101 {
 		limit = 50
 	}
 	args := []interface{}{tenant, limit}
@@ -336,6 +366,29 @@ func (s *RegistryStore) ListCapabilities(ctx context.Context, tenant, id string)
 	v := []registry.Capability{}
 	err := s.DB.SelectContext(ctx, &v, `SELECT c.capability_id,c.display_name,c.description,dc.configuration,dc.enabled FROM device_capabilities dc JOIN capabilities c USING(capability_id) WHERE dc.tenant_id=$1 AND dc.device_id=$2 ORDER BY c.capability_id`, tenant, id)
 	return v, err
+}
+func (s *RegistryStore) ListCapabilitiesForDevices(ctx context.Context, tenant string, ids []string) (map[string][]registry.Capability, error) {
+	out := make(map[string][]registry.Capability, len(ids))
+	for _, id := range ids {
+		out[id] = []registry.Capability{}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := s.DB.QueryxContext(ctx, `SELECT dc.device_id,c.capability_id,c.display_name,c.description,dc.configuration,dc.enabled FROM device_capabilities dc JOIN capabilities c USING(capability_id) WHERE dc.tenant_id=$1 AND dc.device_id=ANY($2) ORDER BY dc.device_id,c.capability_id`, tenant, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var c registry.Capability
+		if err = rows.Scan(&id, &c.CapabilityID, &c.DisplayName, &c.Description, &c.Configuration, &c.Enabled); err != nil {
+			return nil, err
+		}
+		out[id] = append(out[id], c)
+	}
+	return out, rows.Err()
 }
 func (s *RegistryStore) AllCapabilities(ctx context.Context) ([]registry.Capability, error) {
 	v := []registry.Capability{}
@@ -407,6 +460,11 @@ func (s *RegistryStore) ListCredentials(ctx context.Context, tenant, id string) 
 	err := s.DB.SelectContext(ctx, &v, `SELECT credential_id,token_prefix,status,issued_at,expires_at,last_used_at,revoked_at FROM device_credentials WHERE tenant_id=$1 AND device_id=$2 ORDER BY issued_at DESC`, tenant, id)
 	return v, err
 }
+func (s *RegistryStore) ListCredentialsPage(ctx context.Context, tenant, id string, limit int, cursor string) ([]registry.CredentialMetadata, error) {
+	v := []registry.CredentialMetadata{}
+	err := s.DB.SelectContext(ctx, &v, `SELECT credential_id,token_prefix,status,issued_at,expires_at,last_used_at,revoked_at FROM device_credentials WHERE tenant_id=$1 AND device_id=$2 AND credential_id>$3 ORDER BY credential_id LIMIT $4`, tenant, id, cursor, limit)
+	return v, err
+}
 func (s *RegistryStore) RevokeCredential(ctx context.Context, tenant, id, credentialID, actor, requestID string) error {
 	tx, err := s.DB.BeginTxx(ctx, nil)
 	if err != nil {
@@ -460,8 +518,18 @@ func (s *RegistryStore) CreateTicket(ctx context.Context, tenant, id, credential
 	if err != nil {
 		return "", err
 	}
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO connection_tickets(ticket_prefix,ticket_hash,tenant_id,device_id,credential_id,expires_at) SELECT $1,$2,$3,$4,$5,NOW()+$6::interval WHERE EXISTS(SELECT 1 FROM devices WHERE tenant_id=$3 AND device_id=$4 AND lifecycle_status='ACTIVE')`, prefix, hash, tenant, id, credentialID, ttl.String())
-	return raw, err
+	result, err := s.DB.ExecContext(ctx, `INSERT INTO connection_tickets(ticket_prefix,ticket_hash,tenant_id,device_id,credential_id,expires_at)
+		SELECT $1,$2,$3,$4,$5,NOW()+$6::interval
+		WHERE EXISTS(SELECT 1 FROM device_credentials c JOIN devices d USING(tenant_id,device_id) JOIN tenants t USING(tenant_id)
+			WHERE c.credential_id=$5 AND c.tenant_id=$3 AND c.device_id=$4 AND c.status='ACTIVE'
+			AND (c.expires_at IS NULL OR c.expires_at>NOW()) AND d.lifecycle_status='ACTIVE' AND t.status='ACTIVE')`, prefix, hash, tenant, id, credentialID, ttl.String())
+	if err != nil {
+		return "", err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return "", ErrForbidden
+	}
+	return raw, nil
 }
 func (s *RegistryStore) ConsumeTicket(ctx context.Context, raw string) (auth.DevicePrincipal, error) {
 	prefix, err := auth.TokenPrefix(raw)
@@ -476,7 +544,14 @@ func (s *RegistryStore) ConsumeTicket(ctx context.Context, raw string) (auth.Dev
 	var p auth.DevicePrincipal
 	var hash []byte
 	var status string
-	err = tx.QueryRowxContext(ctx, `SELECT x.tenant_id,x.device_id,x.credential_id,d.device_type_id,COALESCE(d.project_id::text,''),x.ticket_hash,d.lifecycle_status FROM connection_tickets x JOIN devices d USING(tenant_id,device_id) JOIN tenants t USING(tenant_id) WHERE x.ticket_prefix=$1 AND x.consumed_at IS NULL AND x.expires_at>NOW() AND t.status='ACTIVE' FOR UPDATE OF x`, prefix).Scan(&p.TenantID, &p.DeviceID, &p.CredentialID, &p.DeviceType, &p.ProjectID, &hash, &status)
+	err = tx.QueryRowxContext(ctx, `SELECT x.tenant_id,x.device_id,x.credential_id,d.device_type_id,COALESCE(d.project_id::text,''),x.ticket_hash,d.lifecycle_status
+		FROM connection_tickets x
+		JOIN devices d USING(tenant_id,device_id)
+		JOIN tenants t USING(tenant_id)
+		JOIN device_credentials cr ON cr.credential_id=x.credential_id AND cr.tenant_id=x.tenant_id AND cr.device_id=x.device_id
+		WHERE x.ticket_prefix=$1 AND x.consumed_at IS NULL AND x.expires_at>NOW()
+		AND t.status='ACTIVE' AND d.lifecycle_status='ACTIVE' AND cr.status='ACTIVE'
+		AND (cr.expires_at IS NULL OR cr.expires_at>NOW()) FOR UPDATE OF x`, prefix).Scan(&p.TenantID, &p.DeviceID, &p.CredentialID, &p.DeviceType, &p.ProjectID, &hash, &status)
 	if err != nil || status != "ACTIVE" || !auth.Verify(raw, hash) {
 		return auth.DevicePrincipal{}, auth.ErrInvalidCredential
 	}
@@ -499,8 +574,19 @@ func (s *RegistryStore) CreateOperatorTicket(ctx context.Context, p auth.Operato
 	if err != nil {
 		return "", err
 	}
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO operator_connection_tickets(ticket_prefix,ticket_hash,api_key_id,tenant_id,role,expires_at) VALUES($1,$2,$3,$4,$5,NOW()+$6::interval)`, prefix, hash, p.APIKeyID, tenant, p.Role, ttl.String())
-	return raw, err
+	result, err := s.DB.ExecContext(ctx, `INSERT INTO operator_connection_tickets(ticket_prefix,ticket_hash,api_key_id,tenant_id,role,expires_at)
+		SELECT $1,$2,$3,$4,$5,NOW()+$6::interval WHERE EXISTS(
+			SELECT 1 FROM operator_api_keys k LEFT JOIN tenants kt ON kt.tenant_id=k.tenant_id
+			WHERE k.api_key_id=$3 AND k.status='ACTIVE' AND (k.expires_at IS NULL OR k.expires_at>NOW())
+			AND (k.role='PLATFORM_ADMIN' OR (k.tenant_id=$4 AND kt.status='ACTIVE')))
+		AND EXISTS(SELECT 1 FROM tenants WHERE tenant_id=$4)`, prefix, hash, p.APIKeyID, tenant, p.Role, ttl.String())
+	if err != nil {
+		return "", err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return "", ErrForbidden
+	}
+	return raw, nil
 }
 func (s *RegistryStore) ConsumeOperatorTicket(ctx context.Context, raw string) (auth.OperatorPrincipal, error) {
 	prefix, err := auth.TokenPrefix(raw)
@@ -514,7 +600,14 @@ func (s *RegistryStore) ConsumeOperatorTicket(ctx context.Context, raw string) (
 	defer tx.Rollback()
 	var p auth.OperatorPrincipal
 	var hash []byte
-	err = tx.QueryRowxContext(ctx, `SELECT api_key_id,tenant_id,role,ticket_hash FROM operator_connection_tickets WHERE ticket_prefix=$1 AND consumed_at IS NULL AND expires_at>NOW() FOR UPDATE`, prefix).Scan(&p.APIKeyID, &p.TenantID, &p.Role, &hash)
+	err = tx.QueryRowxContext(ctx, `SELECT x.api_key_id,x.tenant_id,x.role,x.ticket_hash
+		FROM operator_connection_tickets x
+		JOIN operator_api_keys k ON k.api_key_id=x.api_key_id AND k.role=x.role
+		LEFT JOIN tenants kt ON kt.tenant_id=k.tenant_id
+		WHERE x.ticket_prefix=$1 AND x.consumed_at IS NULL AND x.expires_at>NOW()
+		AND k.status='ACTIVE' AND (k.expires_at IS NULL OR k.expires_at>NOW())
+		AND (k.role='PLATFORM_ADMIN' OR (k.tenant_id=x.tenant_id AND kt.status='ACTIVE'))
+		FOR UPDATE OF x`, prefix).Scan(&p.APIKeyID, &p.TenantID, &p.Role, &hash)
 	if err != nil || !auth.Verify(raw, hash) {
 		return auth.OperatorPrincipal{}, auth.ErrInvalidCredential
 	}
@@ -547,10 +640,91 @@ func (s *RegistryStore) ListAudit(ctx context.Context, tenant string) ([]map[str
 	}
 	return out, rows.Err()
 }
+func (s *RegistryStore) ListAuditPage(ctx context.Context, tenant string, limit int, cursor string) ([]map[string]interface{}, error) {
+	query := `SELECT audit_id,tenant_id,actor_type,actor_id,action,resource_type,resource_id,request_id,outcome,metadata,created_at FROM audit_events WHERE tenant_id=$1`
+	args := []interface{}{tenant}
+	if cursor != "" {
+		parts := strings.SplitN(cursor, "|", 2)
+		if len(parts) != 2 {
+			return nil, ErrInvalidCursor
+		}
+		at, parseErr := time.Parse(time.RFC3339Nano, parts[0])
+		if parseErr != nil {
+			return nil, ErrInvalidCursor
+		}
+		query += ` AND (created_at,audit_id)<($2,$3)`
+		args = append(args, at, parts[1])
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(` ORDER BY created_at DESC,audit_id DESC LIMIT $%d`, len(args))
+	rows, err := s.DB.QueryxContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string]interface{}{}
+	for rows.Next() {
+		m := map[string]interface{}{}
+		if err = rows.MapScan(m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
 
 type OutboxEvent struct {
 	OutboxID, EventID, EventType, TenantID string
 	Payload                                []byte
+	AttemptCount                           int
+}
+
+type OutboxStatus struct {
+	PendingCount    int64      `json:"pending_count"`
+	FailedCount     int64      `json:"failed_count"`
+	OldestPendingAt *time.Time `json:"oldest_pending_at,omitempty"`
+	LastPublishedAt *time.Time `json:"last_successful_publish,omitempty"`
+	LastFailedAt    *time.Time `json:"last_failure,omitempty"`
+}
+
+func (s *RegistryStore) OutboxStatus(ctx context.Context, tenant string) (OutboxStatus, error) {
+	var v OutboxStatus
+	err := s.DB.QueryRowxContext(ctx, `SELECT
+		COUNT(*) FILTER (WHERE status IN('PENDING','RETRY_PENDING')),
+		COUNT(*) FILTER (WHERE status='FAILED'),
+		MIN(created_at) FILTER (WHERE status IN('PENDING','RETRY_PENDING')),
+		MAX(published_at),
+		MAX(last_failed_at)
+		FROM outbox_events WHERE ($1='' OR tenant_id=$1)`, tenant).Scan(&v.PendingCount, &v.FailedCount, &v.OldestPendingAt, &v.LastPublishedAt, &v.LastFailedAt)
+	return v, err
+}
+
+func (s *RegistryStore) RetryFailedOutbox(ctx context.Context, tenant, id, actor, requestID string) error {
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var rowTenant, eventID string
+	err = tx.QueryRowContext(ctx, `SELECT tenant_id,event_id FROM outbox_events WHERE outbox_id=$1 AND status='FAILED' AND ($2='' OR tenant_id=$2) FOR UPDATE`, id, tenant).Scan(&rowTenant, &eventID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE outbox_events SET status='PENDING',attempt_count=0,next_attempt_at=NOW(),last_error=NULL WHERE outbox_id=$1 AND status='FAILED'`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	metadata, _ := json.Marshal(map[string]string{"event_id": eventID})
+	if _, err = tx.ExecContext(ctx, `INSERT INTO audit_events(audit_id,tenant_id,actor_type,actor_id,action,resource_type,resource_id,request_id,outcome,metadata) VALUES($1,$2,'OPERATOR',$3,'OUTBOX_RETRY_REQUESTED','outbox_event',$4,$5,'SUCCESS',$6)`, auth.NewID(), rowTenant, actor, id, requestID, metadata); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *RegistryStore) ClaimOutbox(ctx context.Context, limit int) ([]OutboxEvent, error) {
@@ -562,14 +736,14 @@ func (s *RegistryStore) ClaimOutbox(ctx context.Context, limit int) ([]OutboxEve
 		return nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryxContext(ctx, `SELECT outbox_id,event_id,event_type,tenant_id,payload FROM outbox_events WHERE status IN('PENDING','RETRY_PENDING') AND next_attempt_at<=NOW() ORDER BY CASE WHEN event_type IN('command.created.v1','command.retry.requested.v1') THEN 0 ELSE 1 END,created_at LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
+	rows, err := tx.QueryxContext(ctx, `SELECT outbox_id,event_id,event_type,tenant_id,payload,attempt_count FROM outbox_events WHERE status IN('PENDING','RETRY_PENDING') AND next_attempt_at<=NOW() ORDER BY CASE WHEN event_type IN('command.created.v1','command.retry.requested.v1') THEN 0 ELSE 1 END,created_at LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
 	if err != nil {
 		return nil, err
 	}
 	events := []OutboxEvent{}
 	for rows.Next() {
 		var e OutboxEvent
-		if err = rows.Scan(&e.OutboxID, &e.EventID, &e.EventType, &e.TenantID, &e.Payload); err != nil {
+		if err = rows.Scan(&e.OutboxID, &e.EventID, &e.EventType, &e.TenantID, &e.Payload, &e.AttemptCount); err != nil {
 			return nil, err
 		}
 		events = append(events, e)
@@ -594,10 +768,10 @@ func (s *RegistryStore) MarkOutboxPublishedBatch(ctx context.Context, ids []stri
 	_, err := s.DB.ExecContext(ctx, `UPDATE outbox_events SET status='PUBLISHED',published_at=NOW(),last_error=NULL WHERE outbox_id=ANY($1)`, pq.Array(ids))
 	return err
 }
-func (s *RegistryStore) MarkOutboxFailed(ctx context.Context, id string, errText string) error {
+func (s *RegistryStore) MarkOutboxFailed(ctx context.Context, id string, errText string, delay time.Duration) error {
 	if len(errText) > 500 {
 		errText = errText[:500]
 	}
-	_, err := s.DB.ExecContext(ctx, `UPDATE outbox_events SET status=CASE WHEN attempt_count>=10 THEN 'FAILED' ELSE 'RETRY_PENDING' END,last_error=$2,next_attempt_at=NOW()+INTERVAL '5 seconds' WHERE outbox_id=$1`, id, strings.ReplaceAll(errText, "\n", " "))
+	_, err := s.DB.ExecContext(ctx, `UPDATE outbox_events SET status=CASE WHEN attempt_count>=10 THEN 'FAILED' ELSE 'RETRY_PENDING' END,last_error=$2,last_failed_at=NOW(),next_attempt_at=NOW()+$3::interval WHERE outbox_id=$1`, id, strings.ReplaceAll(errText, "\n", " "), delay.String())
 	return err
 }

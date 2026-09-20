@@ -9,6 +9,7 @@ interface DashboardValue {
   status: SocketStatus;
   lastEventAt: string | null;
   activities: FleetActivity[];
+  events: DashboardTelemetry[];
 }
 
 const DashboardContext = createContext<DashboardValue | null>(null);
@@ -69,6 +70,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<SocketStatus>('DISCONNECTED');
   const [lastEventAt, setLastEventAt] = useState<string | null>(null);
   const [activities, setActivities] = useState<FleetActivity[]>([]);
+  const [events, setEvents] = useState<DashboardTelemetry[]>([]);
   const seen = useRef(new Set<string>());
 
   useEffect(() => {
@@ -131,6 +133,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
           observedAt: observedISO(event),
           message: `Telemetry accepted · ${event.energy_percent}% battery`,
         }, ...current].slice(0, 12));
+        setEvents(current => [event, ...current].slice(0, 100));
       }
     };
 
@@ -180,10 +183,11 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       setStatus('DISCONNECTED');
       seenEvents.clear();
       setActivities([]);
+      setEvents([]);
     };
   }, [api, queryClient, session]);
 
-  const value = useMemo(() => ({ status, lastEventAt, activities }), [status, lastEventAt, activities]);
+  const value = useMemo(() => ({ status, lastEventAt, activities, events }), [status, lastEventAt, activities, events]);
   return <DashboardContext.Provider value={value}>{children}</DashboardContext.Provider>;
 }
 

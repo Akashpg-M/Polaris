@@ -4,19 +4,34 @@ This inventory was derived from the active Gateway and Engine routes and reposit
 
 ## Transport and response conventions
 
+### Phase 2 remediation contract update
+
+Collection endpoints for devices, twins, projects, tasks, commands, credentials, operator keys, and audit events now return `{items,next_cursor,has_more}` inside the standard `data` envelope. Cursors are opaque, signed, resource-specific, and tenant-bound; invalid limits or cursors return stable 400 responses. The frontend API adapter unwraps `items` for existing screens.
+
+Twin connectivity filtering is performed while walking stable registry pages, before the external page is formed. Each internal page is hydrated with one bounded capability query and one Redis pipeline rather than per-device dependency calls. Connectivity can change between requests, so membership is eventually consistent, but a cursor always resumes after the last registry identity examined.
+
+Mobility `h3_cell` is an opaque hexadecimal JSON string throughout browser-facing contracts, never a JSON number. Administrative outbox visibility is available at `GET /api/engine/admin/outbox/status`; a single terminal row can be audited and retried with `POST /api/engine/admin/outbox/:outbox_id/retry` without exposing its payload.
+
 - Container browser traffic is same-origin. Engine REST calls use `/api/engine/*`, Gateway REST calls use `/api/gateway/*`, and Gateway sockets use `/ws/*` through Nginx.
 - Engine control APIs accept `Authorization: Bearer <operator-token>`.
 - A platform administrator must also select a tenant using `X-Tenant-ID` (or the `tenant_id` query fallback). Tenant-scoped principals derive their tenant in the backend; sending the matching header is harmless, but the frontend must never use it to imply authorization.
 - Success responses use `{ "data": <payload>, "request_id": "..." }`.
 - Error responses use `{ "error": { "code": "...", "message": "..." }, "request_id": "..." }`.
 - The backend preserves caller-provided `X-Request-ID`; otherwise it generates one.
+- Supported create/secret mutations accept an optional `Idempotency-Key`. The key is scoped to the authenticated principal, tenant, and operation; an identical completed non-secret request replays its original response, payload reuse returns `IDEMPOTENCY_CONFLICT` (409), and replay of a one-time secret response returns `SECRET_ALREADY_ISSUED` (409) without revealing the secret again. The current covered operations are tenant, project, device, and task creation plus device credential and operator-key issuance/rotation.
 - Common errors are `UNAUTHENTICATED` (401), `FORBIDDEN` (403), `TENANT_REQUIRED` or `INVALID_REQUEST` (400), `NOT_FOUND` (404), `CONFLICT` or `INVALID_LIFECYCLE_TRANSITION` (409), and `INTERNAL_ERROR` (500).
 - Read access is available to `PLATFORM_ADMIN`, `TENANT_ADMIN`, `OPERATOR`, and `VIEWER`. The backend—not the frontend—is the security boundary.
+- Administrative projection recovery is available at `POST /api/engine/admin/projections/redis/rebuild` for platform and tenant administrators. It accepts optional `tenant_id`, `device_id`, and `batch_size`; tenant administrators are always constrained to their authenticated tenant. This is an operator recovery action, not a normal frontend startup call.
 
 ## Phase 1 endpoints
 
 | Method | Path | Authentication / role | Tenant scoping | Query / request | Response data | Pagination | Frontend use |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| GET | `/api/engine/me` | Bearer; every supported role | Authoritative tenant for tenant roles; optional separate selection for platform role | Optional `X-Tenant-ID` for platform selection | `principal_id`, `role`, `scope`, optional `tenant_id`, optional `selected_tenant_id`, `permissions[]` | None | Authoritative session bootstrap and permission gating |
+| POST | `/api/engine/operator-keys` | Platform admin or tenant admin | Platform selects target tenant; tenant admin is fixed to its tenant | `name`, `role`, optional `tenant_id`, optional `expires_at` | `{api_key, secret}`; secret appears once | None | Controlled operator-key issuance |
+| GET | `/api/engine/operator-keys` | Platform admin or tenant admin | Platform may filter `tenant_id`; tenant admin sees its tenant | Optional `tenant_id` | Safe key metadata only | Fixed maximum 100 | Credential administration |
+| POST | `/api/engine/operator-keys/:api_key_id/rotate` | Authorized platform/tenant admin | Target key scope | None | Replacement `{api_key, secret}` | None | Atomic key rotation |
+| POST | `/api/engine/operator-keys/:api_key_id/revoke` | Authorized platform/tenant admin | Target key scope | None | Revoked key ID/status | None | Key revocation |
 | GET | `/api/engine/tenants/:tenant_id` | Bearer; any read role | Platform admin may read explicit tenant; other roles may read only their own | Path tenant ID | Tenant: `tenant_id`, `display_name`, `status`, `metadata`, `created_at`, `updated_at` | None | Validate access session; header tenant context |
 | GET | `/api/engine/projects` | Bearer; any read role | Current tenant | None | Array of Project: `project_id`, `tenant_id`, `name`, optional `description`, `status`, `metadata`, timestamps | Fixed maximum 100; no cursor metadata | Project filter; Projects page |
 | GET | `/api/engine/projects/:project_id` | Bearer; any read role | Current tenant and project ID | Path project ID | One Project | None | Project detail |
@@ -83,7 +98,7 @@ Phase 1 is read-only. Permission utilities model future navigation, but no mutat
 
 ## Confirmed contract discrepancies from the proposed plan
 
-- There is no login/session/current-user endpoint. An operator token is provisioned out of band, and the backend does not return the principal role or tenant after authentication.
+- `GET /api/engine/me` returns authoritative principal role, scope, tenant membership, optional platform tenant selection, and permissions. The controlled operator-key API supports issuance, metadata listing, rotation, and revocation.
 - There is no tenant-list endpoint. Platform administrators must already know/select a tenant ID.
 - Device and twin list responses do not return total counts, `next_cursor`, or `has_more`.
 - `/twins` performs server-side hydration but applies connectivity filtering after selecting the bounded device page.
@@ -97,7 +112,7 @@ All Operations endpoints use the Phase 1 bearer and tenant rules and the standar
 
 | Method | Path | Role | Request / filters | Response data | Semantics |
 | --- | --- | --- | --- | --- | --- |
-| POST | `/api/engine/tasks` | Platform admin, tenant admin, operator | `project_id?`, `task_type`, `priority?`, `requirements`, arbitrary valid JSON `target`, `expires_at?`; optional `X-Correlation-ID` | `{task, command?, timing?}` | Persists intent, then immediately attempts assignment. No eligible device is an accepted `PENDING` result, not an API error. |
+| POST | `/api/engine/tasks` | Platform admin, tenant admin, operator | `project_id?`, `task_type`, `priority?`, `requirements`, arbitrary valid JSON `target`, `expires_at?`; optional `X-Correlation-ID` and `Idempotency-Key` | `{task, command?, scheduling, timing?}` | Validates before persistence. After persistence, recoverable scheduling failures return the durable `PENDING` task with `scheduling:{status:"DEFERRED",reason}`; immediate success reports `ASSIGNED`. An idempotent retry identifies the same task. |
 | GET | `/api/engine/tasks` | All read roles | `limit` 1–100, exclusive `cursor` task ID, `status`, `device_id` | `Task[]` ordered by task ID | No total, next cursor, task type, priority, project, or date filter. |
 | GET | `/api/engine/tasks/:task_id` | All read roles | Path ID | `{task, commands}`; commands bounded to 100 | Tenant-scoped task and its current commands. |
 | POST | `/api/engine/tasks/:task_id/cancel` | Platform admin, tenant admin, operator | No body required | `{task_id,status:"CANCELLED"}` | Legal only while task is pending/assigning/assigned and any command is still `PENDING`. It does not claim a delivered physical command stopped. |
@@ -167,4 +182,42 @@ Traffic scope is currently only `SHARED_TRUSTED`. The browser receives snapshot 
 
 ### Predicted zones and authority limitation
 
-Predicted zones are a last-hour PostgreSQL telemetry density view grouped by coordinates rounded to two decimals, limited to three cells, with fixed 2 km radius and nominal required asset count. Despite legacy comments/log text, it is not ML, forecasting, or autonomous action. The query is not tenant-filtered and emitted zone tenant identity is currently hard-coded. The frontend filters returned rows to the active tenant, labels the view experimental, and never treats it as tenant-safe authoritative analytics.
+Predicted zones are a last-hour PostgreSQL telemetry density view grouped by coordinates rounded to two decimals, limited to three cells, with fixed 2 km radius and nominal required asset count. It is a heuristic, not ML, forecasting, or autonomous action. The backend now scopes the query and returned tenant identity authoritatively; platform admins must select a tenant explicitly.
+
+## Phase 4 platform contracts
+
+Phase 4 uses only existing tenant-scoped APIs. Role selection in the browser is presentation policy; the bearer principal remains the backend authority. Platform administrators can create and change tenants. Platform and tenant administrators can mutate projects, devices, capabilities and credentials. Audit access is limited to those administrator roles. Operators and viewers retain read-only platform diagnostics.
+
+### Registry
+
+| Resource | Available operations | Important limits |
+| --- | --- | --- |
+| Tenant | Create, direct ID lookup, set `ACTIVE`, `SUSPENDED`, or `DEACTIVATED` | No tenant-list endpoint. Tenant mutation is platform-admin only. The API accepts direct status setting and does not publish a stricter transition graph. |
+| Project | List/get, create, patch metadata/name/description/status | Status is `ACTIVE` or `ARCHIVED`; the backend permits reactivation. There is no delete. |
+| Device | List/get, create, patch versions/metadata, activate/suspend/decommission | Decommissioning is terminal. Registration starts at `REGISTERED`. Device types are identifiers; there is no device-type catalog endpoint. |
+| Capability | List catalog, list assignments, PUT assignment/configuration, DELETE assignment | Removing an assignment affects future eligibility, not commands already created. |
+| Credential | List metadata, issue, rotate, revoke | Raw secret is returned exactly once on issue/rotation. Hashes and old secrets are never returned. Rotation atomically revokes the selected active credential and issues a replacement. API issuance does not accept expiry configuration. |
+| Connection ticket | Issue under an active device with an active credential | Short-lived, one-time gateway WebSocket authentication. Browser WebSocket code uses this instead of placing a long-lived credential in a URL. |
+
+Authentication derives tenant and device identity from the credential or ticket. A telemetry payload cannot select a different tenant/device. Tenant/device suspension and credential revocation are observed by existing sessions during gateway registry revalidation.
+
+### Observability and audit
+
+| Browser path | Runtime source | Semantics |
+| --- | --- | --- |
+| `/api/gateway/healthz`, `/readyz` | Gateway process | Liveness and dependency readiness. Readiness reports the first failing Kafka, Redis, or registry dependency. |
+| `/api/engine/healthz`, `/readyz` | Engine process | Liveness plus Core/module readiness and current runtime details. |
+| Gateway `/api/v1/metrics/orchestration` | Gateway memory | Delivery, acknowledgement, connection and related process counters/gauges. |
+| Engine `/api/v1/metrics/orchestration` | Engine memory | Task/command counters and pending gauge. Counters reset on restart and are not durable time series. |
+| `/api/v1/audit-events` | PostgreSQL | Latest 100 current-tenant events, newest first. There are no server filters, cursor, export, or cross-tenant query. |
+| Dashboard WebSocket | Redis normalized projection | Live normalized telemetry only. It is not raw Kafka access or durable history. |
+
+The failures view composes bounded REST reads for failed/expired tasks and commands and stale/offline twins. The event inspector holds at most 100 normalized telemetry events in tab memory. Entity trace performs exact task, command, or twin lookup; the backend exposes neither distributed spans nor arbitrary request-ID lookup.
+
+### Device simulator protocol
+
+The simulator obtains a one-time connection ticket and connects to `/ws/telemetry`. It sends binary Protobuf `SpatialObject` fields 1–15, including boot identity and monotonic sequence. The gateway derives authenticated tenant/device identity and validates the frame before Kafka publication. Incoming command text frames are schema-checked `COMMAND` envelopes. Outgoing text control frames use exact `COMMAND_ACK` and `COMMAND_RESULT` shapes. Delayed replies, duplicate telemetry, lower sequence telemetry, no-ACK behavior and a fresh boot can be exercised; none of this simulator state is persisted.
+
+### Explicitly unavailable
+
+Phase 4 does not fabricate tenant discovery, historical uptime/metrics, Kafka topic browsing, DLQ browsing/replay, server-side audit filters/export, distributed tracing, secret recovery, credential expiry selection, firmware deployment, bulk registry mutation, or notification management. These require new backend contracts.

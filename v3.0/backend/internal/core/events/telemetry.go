@@ -26,6 +26,7 @@ var identityPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // TelemetryEnvelope is the canonical Kafka value. Device-owned facts stay in
 // Payload; trusted platform metadata is added at the gateway boundary.
+
 type TelemetryEnvelope struct {
 	EventID        string            `json:"event_id"`
 	EventType      string            `json:"event_type"`

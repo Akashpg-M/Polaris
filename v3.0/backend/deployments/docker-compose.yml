@@ -55,6 +55,7 @@ services:
         rpk topic create device.command.v1 --partitions 3 --replicas 1 -X brokers=redpanda:29092 || true
         rpk topic create device.command.ack.v1 --partitions 3 --replicas 1 -X brokers=redpanda:29092 || true
         rpk topic create device.command.result.v1 --partitions 3 --replicas 1 -X brokers=redpanda:29092 || true
+        rpk topic create device.command.dead-letter.v1 --partitions 3 --replicas 1 -X brokers=redpanda:29092 || true
   postgres:
     <<: *service-defaults
     image: postgis/postgis:16-3.4
@@ -122,6 +123,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       POSTGRES_URL: postgres://${POSTGRES_USER:-polaris_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend/deployments/.env}@postgres:5432/${POSTGRES_DB:-polaris_core}?sslmode=disable
       DEV_PLATFORM_ADMIN_TOKEN: ${DEV_PLATFORM_ADMIN_TOKEN:?Set DEV_PLATFORM_ADMIN_TOKEN in backend/deployments/.env}
+      PAGINATION_CURSOR_SECRET: ${PAGINATION_CURSOR_SECRET:?Set PAGINATION_CURSOR_SECRET in backend/deployments/.env}
       DEVICE_STALE_AFTER: ${DEVICE_STALE_AFTER:-30s}
       DEVICE_OFFLINE_AFTER: ${DEVICE_OFFLINE_AFTER:-90s}
       OFFLINE_SCAN_INTERVAL: ${OFFLINE_SCAN_INTERVAL:-10s}
